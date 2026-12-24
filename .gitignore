@@ -1,0 +1,8 @@
+bin/
+obj/
+publish/
+.vs/
+*.db
+*.zip
+credentials.json
+GoogleAuthToken/

@@ -1,0 +1,194 @@
+<Window x:Class="NotesSyncApp.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="My Notes App (Google Drive Sync)"
+        Height="680" Width="1040"
+        MinHeight="500" MinWidth="780"
+        Closing="Window_Closing"
+        Closed="Window_Closed">
+    <DockPanel>
+
+        <Menu DockPanel.Dock="Top">
+            <MenuItem Header="_File">
+                <MenuItem Header="_Backup notes..." Click="Backup_Click"/>
+                <Separator/>
+                <MenuItem Header="E_xit" Click="Exit_Click"/>
+            </MenuItem>
+            <MenuItem Header="_View">
+                <MenuItem Header="_Light" Tag="Light" Click="Theme_Click"/>
+                <MenuItem Header="_Dark" Tag="Dark" Click="Theme_Click"/>
+                <MenuItem Header="_Follow Windows" Tag="System" Click="Theme_Click"/>
+            </MenuItem>
+            <MenuItem Header="_Tools">
+                <MenuItem Header="_Resolve sync conflicts..." Click="ShowConflicts_Click"/>
+                <MenuItem Header="_Settings..." Click="Settings_Click"/>
+                <MenuItem Header="View sync _log..." Click="ViewLog_Click"/>
+                <Separator/>
+                <MenuItem Header="_Sync now" Click="SyncNow_Click"/>
+            </MenuItem>
+        </Menu>
+
+        <StatusBar DockPanel.Dock="Bottom">
+            <StatusBarItem>
+                <TextBlock x:Name="SyncStatusText" Text="Local only (Not signed in)" Foreground="{DynamicResource SubtleFg}"/>
+            </StatusBarItem>
+            <Separator/>
+            <StatusBarItem HorizontalAlignment="Right">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="TransferText" Margin="0,0,8,0" VerticalAlignment="Center" Foreground="{DynamicResource SubtleFg}"/>
+                    <ProgressBar x:Name="TransferBar" Width="180" Height="12" Minimum="0" Maximum="100" Visibility="Collapsed"/>
+                </StackPanel>
+            </StatusBarItem>
+        </StatusBar>
+
+        <Grid Margin="10">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <DockPanel Grid.Row="0" Margin="0,0,0,10" LastChildFill="False">
+                <Button Content="+ New Note" Click="NewNote_Click" Padding="12,6" FontWeight="SemiBold" Margin="0,0,8,0"/>
+                <Button Content="Delete Note" Click="DeleteNote_Click" Padding="10,6" Margin="0,0,16,0"/>
+
+                <TextBlock Text="Search:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                <TextBox x:Name="SearchBox" Width="180" VerticalContentAlignment="Center" Padding="4" TextChanged="SearchBox_TextChanged"/>
+
+                <TextBlock Text="Tag:" VerticalAlignment="Center" Margin="16,0,6,0"/>
+                <ComboBox x:Name="TagFilterBox" Width="140" SelectionChanged="TagFilter_Changed"/>
+
+                <Button x:Name="GoogleBtn" DockPanel.Dock="Right" Content="Connect Google Drive" Click="GoogleBtn_Click" Padding="12,6" Margin="8,0,0,0"/>
+                <Button x:Name="SyncNowBtn" DockPanel.Dock="Right" Content="Sync Now" Click="SyncNow_Click" Padding="10,6" IsEnabled="False" Margin="8,0,0,0"/>
+                <Button x:Name="ConflictsBtn" DockPanel.Dock="Right" Content="Conflicts" Click="ShowConflicts_Click" Padding="10,6" Margin="8,0,0,0"/>
+            </DockPanel>
+
+            <Grid Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="260"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <ListBox x:Name="NotesListBox" Grid.Column="0" SelectionChanged="NotesListBox_SelectionChanged" HorizontalContentAlignment="Stretch">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="4">
+                                <TextBlock Text="{Binding DisplayTitle}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="{Binding DisplayUpdated}" FontSize="11" Foreground="Gray"/>
+                                <TextBlock Text="{Binding DisplayTags}" FontSize="11" Foreground="{DynamicResource SubtleFg}" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="{Binding ConflictBadge}" FontSize="11" FontWeight="SemiBold" Foreground="#C75000"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+
+                <Grid x:Name="EditorPanel" Grid.Column="2" IsEnabled="False">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="195"/>
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Margin="0,0,0,8">
+                        <TextBlock Text="Title" FontSize="12" Foreground="Gray" Margin="0,0,0,2"/>
+                        <TextBox x:Name="TitleBox" FontSize="16" FontWeight="SemiBold" Padding="6" TextChanged="NoteEditor_TextChanged"/>
+                        <TextBlock Text="Tags (separate with commas, e.g. work, ideas)" FontSize="12" Foreground="Gray" Margin="0,6,0,2"/>
+                        <TextBox x:Name="TagsBox" Padding="4" TextChanged="NoteEditor_TextChanged"/>
+                    </StackPanel>
+
+                    <Grid Grid.Row="1" Margin="0,0,0,10">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+
+                        <DockPanel Grid.Row="0" Margin="0,0,0,4" LastChildFill="False">
+                            <TextBlock Text="Content" FontSize="12" Foreground="Gray" VerticalAlignment="Center"/>
+                            <ToggleButton x:Name="PreviewToggle" DockPanel.Dock="Right" Content="Preview Markdown"
+                                          Click="PreviewToggle_Click" Padding="8,2"/>
+                        </DockPanel>
+
+                        <Grid Grid.Row="1">
+                            <TextBox x:Name="ContentBox"
+                                     AcceptsReturn="True"
+                                     AcceptsTab="True"
+                                     TextWrapping="Wrap"
+                                     VerticalScrollBarVisibility="Auto"
+                                     FontFamily="Consolas"
+                                     FontSize="14"
+                                     Padding="8"
+                                     TextChanged="NoteEditor_TextChanged"/>
+
+                            <wv2:WebView2 x:Name="PreviewWebView" Visibility="Collapsed"/>
+                        </Grid>
+                    </Grid>
+
+                    <Grid Grid.Row="2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <GroupBox Header="Links" Grid.Column="0" Padding="6">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+
+                                <Grid Grid.Row="0" Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="110"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="LinkTitleBox" Grid.Column="0" ToolTip="Link label (optional)" Padding="3" Margin="0,0,4,0"/>
+                                    <TextBox x:Name="LinkUrlBox" Grid.Column="1" ToolTip="https://example.com" Padding="3" Margin="0,0,4,0"/>
+                                    <Button Content="+ Add" Grid.Column="2" Click="AddLink_Click" Padding="8,3"/>
+                                </Grid>
+
+                                <ListBox x:Name="LinksListBox" Grid.Row="1" HorizontalContentAlignment="Stretch">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <DockPanel Margin="2">
+                                                <Button DockPanel.Dock="Right" Content="X" Tag="{Binding}" Click="RemoveLink_Click" Padding="6,1" Margin="4,0,0,0"/>
+                                                <Button DockPanel.Dock="Right" Content="Open" Tag="{Binding}" Click="OpenLink_Click" Padding="8,1" Margin="4,0,0,0"/>
+                                                <TextBlock Text="{Binding DisplayTitle}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                            </DockPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                            </Grid>
+                        </GroupBox>
+
+                        <GroupBox Header="Attachments (Synced to Google Drive)" Grid.Column="2" Padding="6">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+
+                                <Button Grid.Row="0" Content="+ Attach Document / File" Click="AttachFile_Click" HorizontalAlignment="Left" Padding="10,3" Margin="0,0,0,6"/>
+
+                                <ListBox x:Name="AttachmentsListBox" Grid.Row="1" HorizontalContentAlignment="Stretch">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <DockPanel Margin="2">
+                                                <Button DockPanel.Dock="Right" Content="X" Tag="{Binding}" Click="RemoveAttachment_Click" Padding="6,1" Margin="4,0,0,0"/>
+                                                <Button DockPanel.Dock="Right" Content="Open" Tag="{Binding}" Click="OpenAttachment_Click" Padding="8,1" Margin="4,0,0,0"/>
+                                                <TextBlock DockPanel.Dock="Right" Text="{Binding SyncBadge}" FontSize="11" Foreground="Gray" VerticalAlignment="Center" Margin="6,0"/>
+                                                <TextBlock Text="{Binding FileName}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                            </DockPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                            </Grid>
+                        </GroupBox>
+                    </Grid>
+                </Grid>
+            </Grid>
+        </Grid>
+    </DockPanel>
+</Window>

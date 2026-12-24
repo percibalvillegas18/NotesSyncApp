@@ -1,0 +1,23 @@
+<Window x:Class="NotesSyncApp.LogWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Sync Log"
+        Height="520" Width="780"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False">
+    <DockPanel Margin="12">
+        <TextBlock DockPanel.Dock="Top" x:Name="LogPathText" Foreground="Gray" Margin="0,0,0,6" TextWrapping="Wrap"/>
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+            <Button Content="Refresh" Click="Refresh_Click" Padding="10,4" Margin="0,0,8,0"/>
+            <Button Content="Clear Log" Click="Clear_Click" Padding="10,4" Margin="0,0,8,0"/>
+            <Button Content="Close" IsCancel="True" Click="Close_Click" Padding="10,4"/>
+        </StackPanel>
+        <TextBox x:Name="LogTextBox" IsReadOnly="True"
+                 VerticalScrollBarVisibility="Auto"
+                 HorizontalScrollBarVisibility="Auto"
+                 FontFamily="Consolas"
+                 FontSize="12"
+                 AcceptsReturn="True"
+                 TextWrapping="Wrap"/>
+    </DockPanel>
+</Window>
