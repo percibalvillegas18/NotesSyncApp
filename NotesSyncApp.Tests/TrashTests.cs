@@ -35,6 +35,24 @@ public class TrashTests
     }
 
     [Fact]
+    public void DeleteThenRestore_WithinTheSameClockTick_StillAdvancesTheTimestamp()
+    {
+        // Delete + restore back to back can share a Windows clock tick; the timestamp must still move
+        // forward so the restored note wins over an older remote tombstone.
+        using var tmp = new TempStore();
+        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "T", Content = "body" });
+        var savedUtc = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
+
+        tmp.Store.SoftDeleteNote("n1");
+        var deletedUtc = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
+        Assert.True(deletedUtc > savedUtc);
+
+        Assert.True(tmp.Store.RestoreNote("n1"));
+        var restoredUtc = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
+        Assert.True(restoredUtc > deletedUtc);
+    }
+
+    [Fact]
     public void RestoreNote_KeepsTagsContentAndLinks()
     {
         using var tmp = new TempStore();

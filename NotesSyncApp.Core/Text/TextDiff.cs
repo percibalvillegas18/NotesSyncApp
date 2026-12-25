@@ -66,9 +66,11 @@ public static class TextDiff
 
     public static string ToText(IEnumerable<DiffLine> lines)
     {
+        // Always '\n' (never Environment.NewLine): the diff text is identical on every OS,
+        // so it can be compared, copied and tested deterministically on Windows too.
         var sb = new StringBuilder();
         foreach (var line in lines)
-            sb.AppendLine(line.Kind == '~' ? "  ..." : line.Kind + " " + line.Text);
+            sb.Append(line.Kind == '~' ? "  ..." : line.Kind + " " + line.Text).Append('\n');
         return sb.ToString().TrimEnd();
     }
 

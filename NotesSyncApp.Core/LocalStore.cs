@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using Microsoft.Data.Sqlite;
 
@@ -395,7 +396,7 @@ public partial class LocalStore : ISyncLocalStore
             }
         }
 
-        note.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
+        note.UpdatedAtUtc = NextTimestamp(saved?.UpdatedAtUtc);
         note.IsDirty = true;
         UpsertFullNote(note);
     }
@@ -403,15 +404,43 @@ public partial class LocalStore : ISyncLocalStore
     public void SoftDeleteNote(string noteId)
     {
         using var conn = OpenConnection();
+        var previous = GetUpdatedAtUtc(conn, noteId);
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE Notes
             SET IsDeleted = 1, IsDirty = 1, UpdatedAtUtc = $now
             WHERE Id = $id;
             """;
-        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        cmd.Parameters.AddWithValue("$now", NextTimestamp(previous));
         cmd.Parameters.AddWithValue("$id", noteId);
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>The stored timestamp of a note (null when the note does not exist).</summary>
+    private static string? GetUpdatedAtUtc(SqliteConnection conn, string noteId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT UpdatedAtUtc FROM Notes WHERE Id = $id;";
+        cmd.Parameters.AddWithValue("$id", noteId);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    /// <summary>
+    /// A UTC timestamp that is strictly newer than <paramref name="previousUtc"/>. Windows only
+    /// advances DateTime.UtcNow in ~15.6 ms steps, so two quick edits could otherwise get the very
+    /// same timestamp and look unchanged to conflict detection and sync timestamp comparisons.
+    /// </summary>
+    internal static string NextTimestamp(string? previousUtc)
+    {
+        var now = DateTime.UtcNow;
+        if (!string.IsNullOrEmpty(previousUtc) &&
+            DateTimeOffset.TryParse(previousUtc, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var previous) &&
+            now <= previous.UtcDateTime)
+        {
+            now = previous.UtcDateTime.AddTicks(1);
+        }
+        return now.ToString("O");
     }
 
     public void SaveNoteFromSync(NoteItem note)

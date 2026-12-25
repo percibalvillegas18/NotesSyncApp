@@ -19,13 +19,18 @@ public partial class LocalStore
     public bool RestoreNote(string noteId)
     {
         using var conn = OpenConnection();
+        using var read = conn.CreateCommand();
+        read.CommandText = "SELECT UpdatedAtUtc FROM Notes WHERE Id = $id AND IsDeleted = 1;";
+        read.Parameters.AddWithValue("$id", noteId);
+        if (read.ExecuteScalar() is not string previous) return false;
+
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE Notes
             SET IsDeleted = 0, IsDirty = 1, UpdatedAtUtc = $now
             WHERE Id = $id AND IsDeleted = 1;
             """;
-        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        cmd.Parameters.AddWithValue("$now", NextTimestamp(previous));
         cmd.Parameters.AddWithValue("$id", noteId);
         return cmd.ExecuteNonQuery() > 0;
     }

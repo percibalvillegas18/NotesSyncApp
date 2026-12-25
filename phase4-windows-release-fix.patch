@@ -1,0 +1,192 @@
+diff --git a/NotesSyncApp.Core/LocalStore.Trash.cs b/NotesSyncApp.Core/LocalStore.Trash.cs
+index 18aa2f1..f8b1b29 100644
+--- a/NotesSyncApp.Core/LocalStore.Trash.cs
++++ b/NotesSyncApp.Core/LocalStore.Trash.cs
+@@ -19,13 +19,18 @@ public partial class LocalStore
+     public bool RestoreNote(string noteId)
+     {
+         using var conn = OpenConnection();
++        using var read = conn.CreateCommand();
++        read.CommandText = "SELECT UpdatedAtUtc FROM Notes WHERE Id = $id AND IsDeleted = 1;";
++        read.Parameters.AddWithValue("$id", noteId);
++        if (read.ExecuteScalar() is not string previous) return false;
++
+         using var cmd = conn.CreateCommand();
+         cmd.CommandText = """
+             UPDATE Notes
+             SET IsDeleted = 0, IsDirty = 1, UpdatedAtUtc = $now
+             WHERE Id = $id AND IsDeleted = 1;
+             """;
+-        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
++        cmd.Parameters.AddWithValue("$now", NextTimestamp(previous));
+         cmd.Parameters.AddWithValue("$id", noteId);
+         return cmd.ExecuteNonQuery() > 0;
+     }
+diff --git a/NotesSyncApp.Core/LocalStore.cs b/NotesSyncApp.Core/LocalStore.cs
+index e93b465..ea10368 100644
+--- a/NotesSyncApp.Core/LocalStore.cs
++++ b/NotesSyncApp.Core/LocalStore.cs
+@@ -1,3 +1,4 @@
++using System.Globalization;
+ using System.IO;
+ using Microsoft.Data.Sqlite;
+ 
+@@ -395,7 +396,7 @@ public partial class LocalStore : ISyncLocalStore
+             }
+         }
+ 
+-        note.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
++        note.UpdatedAtUtc = NextTimestamp(saved?.UpdatedAtUtc);
+         note.IsDirty = true;
+         UpsertFullNote(note);
+     }
+@@ -403,17 +404,45 @@ public partial class LocalStore : ISyncLocalStore
+     public void SoftDeleteNote(string noteId)
+     {
+         using var conn = OpenConnection();
++        var previous = GetUpdatedAtUtc(conn, noteId);
+         using var cmd = conn.CreateCommand();
+         cmd.CommandText = """
+             UPDATE Notes
+             SET IsDeleted = 1, IsDirty = 1, UpdatedAtUtc = $now
+             WHERE Id = $id;
+             """;
+-        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
++        cmd.Parameters.AddWithValue("$now", NextTimestamp(previous));
+         cmd.Parameters.AddWithValue("$id", noteId);
+         cmd.ExecuteNonQuery();
+     }
+ 
++    /// <summary>The stored timestamp of a note (null when the note does not exist).</summary>
++    private static string? GetUpdatedAtUtc(SqliteConnection conn, string noteId)
++    {
++        using var cmd = conn.CreateCommand();
++        cmd.CommandText = "SELECT UpdatedAtUtc FROM Notes WHERE Id = $id;";
++        cmd.Parameters.AddWithValue("$id", noteId);
++        return cmd.ExecuteScalar() as string;
++    }
++
++    /// <summary>
++    /// A UTC timestamp that is strictly newer than <paramref name="previousUtc"/>. Windows only
++    /// advances DateTime.UtcNow in ~15.6 ms steps, so two quick edits could otherwise get the very
++    /// same timestamp and look unchanged to conflict detection and sync timestamp comparisons.
++    /// </summary>
++    internal static string NextTimestamp(string? previousUtc)
++    {
++        var now = DateTime.UtcNow;
++        if (!string.IsNullOrEmpty(previousUtc) &&
++            DateTimeOffset.TryParse(previousUtc, CultureInfo.InvariantCulture,
++                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var previous) &&
++            now <= previous.UtcDateTime)
++        {
++            now = previous.UtcDateTime.AddTicks(1);
++        }
++        return now.ToString("O");
++    }
++
+     public void SaveNoteFromSync(NoteItem note)
+     {
+         UpsertFullNote(note);
+diff --git a/NotesSyncApp.Core/Sync/SyncEngine.cs b/NotesSyncApp.Core/Sync/SyncEngine.cs
+index 55b0c84..f93cd92 100644
+--- a/NotesSyncApp.Core/Sync/SyncEngine.cs
++++ b/NotesSyncApp.Core/Sync/SyncEngine.cs
+@@ -132,7 +132,7 @@ public sealed class SyncEngine
+             local.Title = merged.Title;
+             local.Content = merged.Content;
+             local.Tags = merged.Tags;
+-            local.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
++            local.UpdatedAtUtc = LocalStore.NextTimestamp(local.UpdatedAtUtc);
+             local.LastSyncedUtc = remoteDto.UpdatedAtUtc;
+             local.IsDirty = true;
+             local.IsDeleted = false;
+diff --git a/NotesSyncApp.Core/Text/TextDiff.cs b/NotesSyncApp.Core/Text/TextDiff.cs
+index 6dc65a2..1c28bdb 100644
+--- a/NotesSyncApp.Core/Text/TextDiff.cs
++++ b/NotesSyncApp.Core/Text/TextDiff.cs
+@@ -66,9 +66,11 @@ public static class TextDiff
+ 
+     public static string ToText(IEnumerable<DiffLine> lines)
+     {
++        // Always '\n' (never Environment.NewLine): the diff text is identical on every OS,
++        // so it can be compared, copied and tested deterministically on Windows too.
+         var sb = new StringBuilder();
+         foreach (var line in lines)
+-            sb.AppendLine(line.Kind == '~' ? "  ..." : line.Kind + " " + line.Text);
++            sb.Append(line.Kind == '~' ? "  ..." : line.Kind + " " + line.Text).Append('\n');
+         return sb.ToString().TrimEnd();
+     }
+ 
+diff --git a/NotesSyncApp.Tests/LocalStoreTests.cs b/NotesSyncApp.Tests/LocalStoreTests.cs
+index 03b3a78..44b7ffb 100644
+--- a/NotesSyncApp.Tests/LocalStoreTests.cs
++++ b/NotesSyncApp.Tests/LocalStoreTests.cs
+@@ -117,6 +117,26 @@ public class LocalStoreTests
+         return (tmp.Store, "n1", stale.Id);
+     }
+ 
++    [Fact]
++    public void RapidSuccessiveSaves_AlwaysGetStrictlyNewerTimestamps()
++    {
++        // Windows ticks are ~15.6 ms apart, so two saves in the same tick must not share a timestamp.
++        using var tmp = new TempStore();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "T", Content = "v0" });
++        var previous = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
++
++        for (int i = 1; i <= 10; i++)
++        {
++            var note = tmp.Store.GetNoteById("n1")!;
++            note.Content = "v" + i;
++            tmp.Store.SaveNoteFromUi(note);
++
++            var next = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
++            Assert.True(next > previous, $"save {i}: {next:O} should be newer than {previous:O}");
++            previous = next;
++        }
++    }
++
+     [Fact]
+     public void MarkNoteSynced_ClearsDirtyAndStoresBase()
+     {
+diff --git a/NotesSyncApp.Tests/TextDiffTests.cs b/NotesSyncApp.Tests/TextDiffTests.cs
+index e62c5bf..cb73c95 100644
+--- a/NotesSyncApp.Tests/TextDiffTests.cs
++++ b/NotesSyncApp.Tests/TextDiffTests.cs
+@@ -73,6 +73,8 @@ public class TextDiffTests
+         });
+ 
+         Assert.Equal("  same\n- old\n+ new\n  ...", text);
++        // Always '\n', also when the tests run on Windows (no \r\n from Environment.NewLine).
++        Assert.DoesNotContain("\r", text);
+     }
+ 
+     [Fact]
+diff --git a/NotesSyncApp.Tests/TrashTests.cs b/NotesSyncApp.Tests/TrashTests.cs
+index e1563f2..eb8595a 100644
+--- a/NotesSyncApp.Tests/TrashTests.cs
++++ b/NotesSyncApp.Tests/TrashTests.cs
+@@ -34,6 +34,24 @@ public class TrashTests
+         Assert.False(tmp.Store.RestoreNote("no-such-note"));
+     }
+ 
++    [Fact]
++    public void DeleteThenRestore_WithinTheSameClockTick_StillAdvancesTheTimestamp()
++    {
++        // Delete + restore back to back can share a Windows clock tick; the timestamp must still move
++        // forward so the restored note wins over an older remote tombstone.
++        using var tmp = new TempStore();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "T", Content = "body" });
++        var savedUtc = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
++
++        tmp.Store.SoftDeleteNote("n1");
++        var deletedUtc = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
++        Assert.True(deletedUtc > savedUtc);
++
++        Assert.True(tmp.Store.RestoreNote("n1"));
++        var restoredUtc = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
++        Assert.True(restoredUtc > deletedUtc);
++    }
++
+     [Fact]
+     public void RestoreNote_KeepsTagsContentAndLinks()
+     {
