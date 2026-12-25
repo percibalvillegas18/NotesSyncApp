@@ -752,6 +752,14 @@ public partial class MainWindow : Window
             };
             if (picker.ShowDialog() != true) return;
 
+            var problem = GoogleCredentials.ValidateFile(picker.FileName);
+            if (problem != null)
+            {
+                MessageBox.Show($"That file cannot be used for Google sign-in:\n{problem}",
+                    "Google Sign-In", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             File.Copy(picker.FileName, LocalStore.SavedCredentialsPath, overwrite: true);
             credsPath = LocalStore.SavedCredentialsPath;
         }

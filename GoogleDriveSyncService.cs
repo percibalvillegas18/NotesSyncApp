@@ -56,9 +56,20 @@ public class GoogleDriveSyncService : ISyncBackend
 
     public static string? FindCredentialsFile()
     {
-        var exeDirCreds = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "credentials.json");
-        if (File.Exists(exeDirCreds)) return exeDirCreds;
-        if (File.Exists(LocalStore.SavedCredentialsPath)) return LocalStore.SavedCredentialsPath;
+        // Only return a file that really is a Google OAuth client secrets JSON. Any other JSON
+        // picked earlier (for example NotesSyncApp.deps.json) must not count as credentials.
+        var candidates = new[]
+        {
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "credentials.json"),
+            LocalStore.SavedCredentialsPath
+        };
+
+        foreach (var path in candidates)
+        {
+            if (File.Exists(path) && GoogleCredentials.ValidateFile(path) == null)
+                return path;
+        }
+
         return null;
     }
 
@@ -72,6 +83,10 @@ public class GoogleDriveSyncService : ISyncBackend
 
     public async Task ConnectAsync(string credentialsPath, CancellationToken ct = default)
     {
+        var problem = GoogleCredentials.ValidateFile(credentialsPath);
+        if (problem != null)
+            throw new InvalidOperationException(problem);
+
         // Tokens saved by older versions were written in plain text. Encrypt them first.
         await TokenStoreMigration.MigrateLegacyTokenAsync();
 
