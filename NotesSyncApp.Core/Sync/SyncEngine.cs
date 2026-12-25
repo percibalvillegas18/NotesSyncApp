@@ -132,7 +132,7 @@ public sealed class SyncEngine
             local.Title = merged.Title;
             local.Content = merged.Content;
             local.Tags = merged.Tags;
-            local.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
+            local.UpdatedAtUtc = LocalStore.NextTimestamp(local.UpdatedAtUtc);
             local.LastSyncedUtc = remoteDto.UpdatedAtUtc;
             local.IsDirty = true;
             local.IsDeleted = false;

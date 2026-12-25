@@ -118,6 +118,26 @@ public class LocalStoreTests
     }
 
     [Fact]
+    public void RapidSuccessiveSaves_AlwaysGetStrictlyNewerTimestamps()
+    {
+        // Windows ticks are ~15.6 ms apart, so two saves in the same tick must not share a timestamp.
+        using var tmp = new TempStore();
+        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "T", Content = "v0" });
+        var previous = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
+
+        for (int i = 1; i <= 10; i++)
+        {
+            var note = tmp.Store.GetNoteById("n1")!;
+            note.Content = "v" + i;
+            tmp.Store.SaveNoteFromUi(note);
+
+            var next = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
+            Assert.True(next > previous, $"save {i}: {next:O} should be newer than {previous:O}");
+            previous = next;
+        }
+    }
+
+    [Fact]
     public void MarkNoteSynced_ClearsDirtyAndStoresBase()
     {
         using var tmp = new TempStore();

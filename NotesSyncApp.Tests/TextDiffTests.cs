@@ -73,6 +73,8 @@ public class TextDiffTests
         });
 
         Assert.Equal("  same\n- old\n+ new\n  ...", text);
+        // Always '\n', also when the tests run on Windows (no \r\n from Environment.NewLine).
+        Assert.DoesNotContain("\r", text);
     }
 
     [Fact]
