@@ -19,12 +19,18 @@ public partial class LocalStore
     public bool RestoreNote(string noteId)
     {
         using var conn = OpenConnection();
+        // Read + update run in one transaction so two concurrent restores cannot both read the
+        // same previous timestamp and write the same "new" one.
+        using var tx = conn.BeginTransaction();
+
         using var read = conn.CreateCommand();
+        read.Transaction = tx;
         read.CommandText = "SELECT UpdatedAtUtc FROM Notes WHERE Id = $id AND IsDeleted = 1;";
         read.Parameters.AddWithValue("$id", noteId);
         if (read.ExecuteScalar() is not string previous) return false;
 
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             UPDATE Notes
             SET IsDeleted = 0, IsDirty = 1, UpdatedAtUtc = $now
@@ -32,7 +38,10 @@ public partial class LocalStore
             """;
         cmd.Parameters.AddWithValue("$now", NextTimestamp(previous));
         cmd.Parameters.AddWithValue("$id", noteId);
-        return cmd.ExecuteNonQuery() > 0;
+        if (cmd.ExecuteNonQuery() == 0) return false;
+
+        tx.Commit();
+        return true;
     }
 
     /// <summary>Permanently removes a soft-deleted note and its link / attachment rows.</summary>

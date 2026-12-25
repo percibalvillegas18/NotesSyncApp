@@ -203,6 +203,7 @@ public class SyncEngineTests
         var local = tmp.Store.GetNoteById("n1")!;
         local.Content = "LOCAL1\nline2\nline3";
         tmp.Store.SaveNoteFromUi(local);
+        var editedUtc = DateTimeOffset.Parse(tmp.Store.GetNoteById("n1")!.UpdatedAtUtc);
 
         var remote = backend.Get("n1")!;
         remote.Content = "line1\nline2\nREMOTE3";
@@ -221,6 +222,7 @@ public class SyncEngineTests
         Assert.False(merged.IsDirty);
         Assert.Equal(merged.UpdatedAtUtc, merged.LastSyncedUtc);
         Assert.Contains("LOCAL1", NoteBaseSnapshot.TryParse(merged.SyncBase)!.Content);
+        Assert.True(DateTimeOffset.Parse(merged.UpdatedAtUtc) > editedUtc);
 
         // No conflict copy was created.
         Assert.Empty(tmp.Store.GetConflictCopies());

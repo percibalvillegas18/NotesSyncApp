@@ -269,7 +269,7 @@ public sealed class SyncEngine
             Title = $"{original.DisplayTitle} (Conflict copy - {Environment.MachineName})",
             Content = original.Content,
             Tags = original.Tags,
-            UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
+            UpdatedAtUtc = LocalStore.NextTimestamp(original.UpdatedAtUtc),
             LastSyncedUtc = null,
             IsDirty = true,
             IsDeleted = false,

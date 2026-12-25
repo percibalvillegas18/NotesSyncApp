@@ -34,3 +34,22 @@ jobs:
 
       - name: Build the Windows app (compile check)
         run: dotnet build NotesSyncApp.csproj -c Release -p:EnableWindowsTargeting=true --nologo
+
+  test-windows:
+    name: Unit tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+          cache: true
+          cache-dependency-path: "**/*.csproj"
+
+      # Runs the suite on a real Windows clock and newline behaviour: the determinism fixes
+      # (strictly increasing timestamps, LF-only diff text) are only exercised here.
+      - name: Run unit tests
+        run: dotnet test NotesSyncApp.Tests/NotesSyncApp.Tests.csproj -c Release --nologo
