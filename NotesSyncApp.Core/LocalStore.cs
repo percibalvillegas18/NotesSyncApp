@@ -3,27 +3,38 @@ using Microsoft.Data.Sqlite;
 
 namespace NotesSyncApp;
 
-public partial class LocalStore
+public partial class LocalStore : ISyncLocalStore
 {
     public static readonly string AppDataRoot =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NotesSyncApp");
 
+    public static readonly string DatabasePath = Path.Combine(AppDataRoot, "notes.db");
     public static readonly string AttachmentsFolder = Path.Combine(AppDataRoot, "Attachments");
     public static readonly string TokenFolder = Path.Combine(AppDataRoot, "GoogleAuthToken");
     public static readonly string SavedCredentialsPath = Path.Combine(AppDataRoot, "credentials.json");
 
     private const string NoteSelect =
-        "SELECT Id, Title, Content, UpdatedAtUtc, LastSyncedUtc, IsDirty, IsDeleted, DriveFileId, Tags, ConflictOf FROM Notes";
+        "SELECT Id, Title, Content, UpdatedAtUtc, LastSyncedUtc, IsDirty, IsDeleted, DriveFileId, Tags, ConflictOf, SyncBase FROM Notes";
 
     private readonly string _connectionString;
 
-    public LocalStore()
-    {
-        Directory.CreateDirectory(AppDataRoot);
-        Directory.CreateDirectory(AttachmentsFolder);
+    /// <summary>Root folder of this store (defaults to %LocalAppData%\NotesSyncApp; tests pass a temp folder).</summary>
+    public string RootPath { get; }
+    public string DbPath { get; }
+    public string AttachmentsPath { get; }
 
-        var dbPath = Path.Combine(AppDataRoot, "notes.db");
-        _connectionString = $"Data Source={dbPath}";
+    public LocalStore(string? rootPath = null)
+    {
+        RootPath = rootPath ?? AppDataRoot;
+        DbPath = Path.Combine(RootPath, "notes.db");
+        AttachmentsPath = Path.Combine(RootPath, "Attachments");
+
+        Directory.CreateDirectory(RootPath);
+        Directory.CreateDirectory(AttachmentsPath);
+
+        // WAL keeps readers and the periodic backup from blocking the UI writer;
+        // Default Timeout retries commands that hit a locked database (seconds).
+        _connectionString = $"Data Source={DbPath};Default Timeout=5";
         InitializeDatabase();
     }
 
@@ -31,12 +42,25 @@ public partial class LocalStore
     {
         var conn = new SqliteConnection(_connectionString);
         conn.Open();
+        // Wait up to 5 s for a writer (e.g. a backup or a second app instance) instead of
+        // failing immediately with SQLITE_BUSY.
+        using (var busy = conn.CreateCommand())
+        {
+            busy.CommandText = "PRAGMA busy_timeout=5000;";
+            busy.ExecuteNonQuery();
+        }
         return conn;
     }
 
     private void InitializeDatabase()
     {
         using var conn = OpenConnection();
+        using (var wal = conn.CreateCommand())
+        {
+            // Persistent database setting: must be outside of a transaction.
+            wal.CommandText = "PRAGMA journal_mode=WAL;";
+            wal.ExecuteScalar();
+        }
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = """
@@ -77,6 +101,67 @@ public partial class LocalStore
 
         EnsureColumn(conn, "Notes", "Tags", "TEXT NOT NULL DEFAULT ''");
         EnsureColumn(conn, "Notes", "ConflictOf", "TEXT");
+        EnsureColumn(conn, "Notes", "SyncBase", "TEXT");
+
+        using (var idx = conn.CreateCommand())
+        {
+            idx.CommandText = """
+                CREATE INDEX IF NOT EXISTS IX_Notes_Deleted_Updated ON Notes(IsDeleted, UpdatedAtUtc DESC);
+                CREATE INDEX IF NOT EXISTS IX_Notes_Dirty_Deleted ON Notes(IsDirty, IsDeleted);
+                CREATE INDEX IF NOT EXISTS IX_Links_NoteId ON Links(NoteId);
+                CREATE INDEX IF NOT EXISTS IX_Attachments_NoteId ON Attachments(NoteId);
+                """;
+            idx.ExecuteNonQuery();
+        }
+
+        InitializeFullTextSearch(conn);
+    }
+
+    /// <summary>
+    /// FTS5 index over Title / Content / Tags, kept in sync by triggers. Existing
+    /// databases are back-filled once ("rebuild") when the virtual table is first created.
+    /// </summary>
+    private static void InitializeFullTextSearch(SqliteConnection conn)
+    {
+        bool existed;
+        using (var check = conn.CreateCommand())
+        {
+            check.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'NotesSearch';";
+            existed = Convert.ToInt64(check.ExecuteScalar()) > 0;
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE VIRTUAL TABLE IF NOT EXISTS NotesSearch USING fts5(
+                    Title, Content, Tags, content='Notes', content_rowid='rowid');
+
+                CREATE TRIGGER IF NOT EXISTS Notes_ai AFTER INSERT ON Notes BEGIN
+                    INSERT INTO NotesSearch(rowid, Title, Content, Tags)
+                    VALUES (new.rowid, new.Title, new.Content, new.Tags);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS Notes_ad AFTER DELETE ON Notes BEGIN
+                    INSERT INTO NotesSearch(NotesSearch, rowid, Title, Content, Tags)
+                    VALUES ('delete', old.rowid, old.Title, old.Content, old.Tags);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS Notes_au AFTER UPDATE ON Notes BEGIN
+                    INSERT INTO NotesSearch(NotesSearch, rowid, Title, Content, Tags)
+                    VALUES ('delete', old.rowid, old.Title, old.Content, old.Tags);
+                    INSERT INTO NotesSearch(rowid, Title, Content, Tags)
+                    VALUES (new.rowid, new.Title, new.Content, new.Tags);
+                END;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        if (!existed)
+        {
+            using var rebuild = conn.CreateCommand();
+            rebuild.CommandText = "INSERT INTO NotesSearch(NotesSearch) VALUES('rebuild');";
+            rebuild.ExecuteNonQuery();
+        }
     }
 
     private static void EnsureColumn(SqliteConnection conn, string table, string column, string definition)
@@ -138,18 +223,40 @@ public partial class LocalStore
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
 
-        if (string.IsNullOrWhiteSpace(search))
+        var ftsQuery = string.IsNullOrWhiteSpace(search) ? null : BuildFtsQuery(search);
+        if (ftsQuery == null && !string.IsNullOrWhiteSpace(search))
+        {
+            // The search text contains no word characters (e.g. just punctuation): nothing can match.
+            return new List<NoteItem>();
+        }
+
+        if (ftsQuery == null)
         {
             cmd.CommandText = NoteSelect + " WHERE IsDeleted = 0 ORDER BY UpdatedAtUtc DESC;";
         }
         else
         {
+            // Full-text search through the FTS5 index (prefix match on every term).
             cmd.CommandText = NoteSelect +
-                " WHERE IsDeleted = 0 AND (Title LIKE $q OR Content LIKE $q OR Tags LIKE $q) ORDER BY UpdatedAtUtc DESC;";
-            cmd.Parameters.AddWithValue("$q", $"%{search.Trim()}%");
+                " WHERE IsDeleted = 0 AND rowid IN (SELECT rowid FROM NotesSearch WHERE NotesSearch MATCH $q) ORDER BY UpdatedAtUtc DESC;";
+            cmd.Parameters.AddWithValue("$q", ftsQuery);
         }
 
         return ReadNotes(conn, cmd, includeChildren: false);
+    }
+
+    /// <summary>
+    /// Builds an FTS5 MATCH expression from free text: every word term becomes a quoted prefix
+    /// query. Returns null when the text has no word characters at all.
+    /// </summary>
+    private static string? BuildFtsQuery(string raw)
+    {
+        var terms = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(t => t.Any(char.IsLetterOrDigit))
+            .Select(t => "\"" + t.Replace("\"", "\"\"") + "\"*")
+            .ToList();
+        if (terms.Count == 0) return null;
+        return string.Join(" AND ", terms);
     }
 
     public List<NoteItem> GetAllNotesForSync()
@@ -158,6 +265,16 @@ public partial class LocalStore
         using var cmd = conn.CreateCommand();
         cmd.CommandText = NoteSelect + ";";
         return ReadNotes(conn, cmd, includeChildren: true);
+    }
+
+    /// <summary>True when at least one note (including tombstones) still has local changes to push.</summary>
+    public bool HasPendingLocalChanges()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT EXISTS(SELECT 1 FROM Notes WHERE IsDirty = 1);";
+        var result = cmd.ExecuteScalar();
+        return result != null && Convert.ToInt64(result) != 0;
     }
 
     public NoteItem? GetNoteById(string id)
@@ -187,7 +304,8 @@ public partial class LocalStore
                     IsDeleted = reader.GetInt32(6) != 0,
                     DriveFileId = reader.IsDBNull(7) ? null : reader.GetString(7),
                     Tags = reader.IsDBNull(8) ? "" : reader.GetString(8),
-                    ConflictOf = reader.IsDBNull(9) ? null : reader.GetString(9)
+                    ConflictOf = reader.IsDBNull(9) ? null : reader.GetString(9),
+                    SyncBase = reader.IsDBNull(10) ? null : reader.GetString(10)
                 });
             }
         }
@@ -259,6 +377,7 @@ public partial class LocalStore
             note.LastSyncedUtc = null;
             note.DriveFileId = null;
             note.IsDeleted = false;
+            note.SyncBase = null;
             foreach (var l in note.Links) { l.Id = Guid.NewGuid().ToString(); l.NoteId = note.Id; }
             foreach (var a in note.Attachments) { a.Id = Guid.NewGuid().ToString(); a.NoteId = note.Id; }
         }
@@ -266,6 +385,7 @@ public partial class LocalStore
         {
             note.LastSyncedUtc = saved.LastSyncedUtc;
             note.DriveFileId = saved.DriveFileId;
+            note.SyncBase = saved.SyncBase;
             foreach (var a in note.Attachments)
             {
                 var old = saved.Attachments.FirstOrDefault(x => x.Id == a.Id);
@@ -308,8 +428,8 @@ public partial class LocalStore
         {
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO Notes (Id, Title, Content, UpdatedAtUtc, LastSyncedUtc, IsDirty, IsDeleted, DriveFileId, Tags, ConflictOf)
-                VALUES ($id, $title, $content, $updated, $synced, $dirty, $deleted, $driveId, $tags, $conflictOf)
+                INSERT INTO Notes (Id, Title, Content, UpdatedAtUtc, LastSyncedUtc, IsDirty, IsDeleted, DriveFileId, Tags, ConflictOf, SyncBase)
+                VALUES ($id, $title, $content, $updated, $synced, $dirty, $deleted, $driveId, $tags, $conflictOf, $syncBase)
                 ON CONFLICT(Id) DO UPDATE SET
                     Title = excluded.Title,
                     Content = excluded.Content,
@@ -319,7 +439,8 @@ public partial class LocalStore
                     IsDeleted = excluded.IsDeleted,
                     DriveFileId = COALESCE(excluded.DriveFileId, Notes.DriveFileId),
                     Tags = excluded.Tags,
-                    ConflictOf = excluded.ConflictOf;
+                    ConflictOf = excluded.ConflictOf,
+                    SyncBase = COALESCE(excluded.SyncBase, Notes.SyncBase);
                 """;
             cmd.Parameters.AddWithValue("$id", note.Id);
             cmd.Parameters.AddWithValue("$title", note.Title);
@@ -331,6 +452,7 @@ public partial class LocalStore
             cmd.Parameters.AddWithValue("$driveId", (object?)note.DriveFileId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$tags", note.Tags ?? "");
             cmd.Parameters.AddWithValue("$conflictOf", (object?)note.ConflictOf ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$syncBase", (object?)note.SyncBase ?? DBNull.Value);
             cmd.ExecuteNonQuery();
         }
 
@@ -397,7 +519,7 @@ public partial class LocalStore
         cmd.ExecuteNonQuery();
     }
 
-    public void MarkNoteSynced(string noteId, string uploadedUpdatedAtUtc, string driveFileId)
+    public void MarkNoteSynced(string noteId, string uploadedUpdatedAtUtc, string driveFileId, string? syncBase)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
@@ -405,22 +527,29 @@ public partial class LocalStore
             UPDATE Notes
             SET IsDirty = CASE WHEN UpdatedAtUtc = $uploadedUtc THEN 0 ELSE 1 END,
                 LastSyncedUtc = $uploadedUtc,
-                DriveFileId = $driveId
+                DriveFileId = $driveId,
+                SyncBase = COALESCE($syncBase, SyncBase)
             WHERE Id = $id;
             """;
         cmd.Parameters.AddWithValue("$uploadedUtc", uploadedUpdatedAtUtc);
         cmd.Parameters.AddWithValue("$driveId", driveFileId);
+        cmd.Parameters.AddWithValue("$syncBase", (object?)syncBase ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$id", noteId);
         cmd.ExecuteNonQuery();
     }
 
     public static string SanitizeFileName(string fileName)
     {
-        var justName = Path.GetFileName(fileName);
+        // Treat both separators as path separators so the result is safe on Windows
+        // and when the code runs on Unix-based test runners.
+        var justName = Path.GetFileName((fileName ?? "").Replace('\\', '/'));
         foreach (var c in Path.GetInvalidFileNameChars())
         {
             justName = justName.Replace(c, '_');
         }
-        return string.IsNullOrWhiteSpace(justName) ? "attachment.bin" : justName;
+        justName = justName.Trim();
+        if (string.IsNullOrWhiteSpace(justName) || justName is "." or "..")
+            return "attachment.bin";
+        return justName;
     }
 }

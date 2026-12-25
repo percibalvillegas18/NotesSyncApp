@@ -8,7 +8,18 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>app.ico</ApplicationIcon>
+    <Version>1.6.0</Version>
+    <AssemblyTitle>My Notes App</AssemblyTitle>
+    <Product>NotesSyncApp</Product>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Sub-projects live inside this folder but are built on their own. -->
+    <Compile Remove="NotesSyncApp.Core\**;NotesSyncApp.Tests\**" />
+    <EmbeddedResource Remove="NotesSyncApp.Core\**;NotesSyncApp.Tests\**" />
+    <None Remove="NotesSyncApp.Core\**;NotesSyncApp.Tests\**" />
+    <Page Remove="NotesSyncApp.Core\**;NotesSyncApp.Tests\**" />
+  </ItemGroup>
 
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
@@ -19,8 +30,13 @@
   <ItemGroup>
     <PackageReference Include="Google.Apis.Drive.v3" Version="1.68.0.3627" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.10" />
-    <PackageReference Include="Markdig" Version="0.37.0" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2739.15" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Models, SQLite store, Markdown renderer and the sync engine are platform-neutral and unit-tested. -->
+    <ProjectReference Include="NotesSyncApp.Core\NotesSyncApp.Core.csproj" />
   </ItemGroup>
 
   <ItemGroup>

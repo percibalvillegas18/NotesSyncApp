@@ -1,0 +1,3408 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..1e305ca
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,26 @@
++name: CI
++
++on:
++  push:
++    branches: ["**"]
++  pull_request:
++
++permissions:
++  contents: read
++
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Setup .NET 8
++        uses: actions/setup-dotnet@v4
++        with:
++          dotnet-version: "8.0.x"
++
++      - name: Run unit tests
++        run: dotnet test NotesSyncApp.Tests/NotesSyncApp.Tests.csproj -c Release
++
++      - name: Build the Windows app (compile check)
++        run: dotnet build NotesSyncApp.csproj -c Release -p:EnableWindowsTargeting=true
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 8b98793..248a6d0 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -19,6 +19,9 @@ jobs:
+         with:
+           dotnet-version: "8.0.x"
+ 
++      - name: Run unit tests
++        run: dotnet test NotesSyncApp.Tests/NotesSyncApp.Tests.csproj -c Release
++
+       - name: Read version from tag
+         id: version
+         shell: bash
+@@ -34,4 +37,4 @@ jobs:
+         uses: softprops/action-gh-release@v2
+         with:
+           files: NotesSyncApp-win-x64.zip
+-          generate_release_notes: true
+\ No newline at end of file
++          generate_release_notes: true
+diff --git a/GoogleDriveSyncService.cs b/GoogleDriveSyncService.cs
+index d29ad3d..b06a47f 100644
+--- a/GoogleDriveSyncService.cs
++++ b/GoogleDriveSyncService.cs
+@@ -18,10 +18,17 @@ public class SyncResult
+     public bool Success { get; set; }
+     public bool PulledChanges { get; set; }
+     public bool PushedChanges { get; set; }
++    public int MergedNotes { get; set; }
++    public int FailedNotes { get; set; }
++    public SyncFailureKind FailureKind { get; set; } = SyncFailureKind.None;
+     public string Message { get; set; } = "";
+ }
+ 
+-public class GoogleDriveSyncService
++/// <summary>
++/// Google Drive implementation of <see cref="ISyncBackend"/>. The reconciliation logic itself lives in
++/// <see cref="SyncEngine"/>; this class only knows how to talk to Drive.
++/// </summary>
++public class GoogleDriveSyncService : ISyncBackend
+ {
+     private const string RootFolderName = "My Notes App";
+     private const string NotesFolderName = "Notes";
+@@ -108,141 +115,70 @@ public class GoogleDriveSyncService
+         catch { }
+     }
+ 
+-    private async Task EnsureDriveFoldersAsync(CancellationToken ct)
+-    {
+-        if (_drive == null) throw new InvalidOperationException("Not connected to Google Drive.");
+-        if (!string.IsNullOrEmpty(_notesFolderId) && !string.IsNullOrEmpty(_attachmentsFolderId))
+-            return;
+-
+-        var rootId = await FindOrCreateFolderAsync(RootFolderName, parentId: null, ct);
+-        _notesFolderId = await FindOrCreateFolderAsync(NotesFolderName, rootId, ct);
+-        _attachmentsFolderId = await FindOrCreateFolderAsync(AttachmentsFolderName, rootId, ct);
+-    }
+-
+-    private async Task<string> FindOrCreateFolderAsync(string folderName, string? parentId, CancellationToken ct)
+-    {
+-        var listReq = _drive!.Files.List();
+-        var parentClause = parentId != null ? $" and '{parentId}' in parents" : "";
+-        listReq.Q = $"name = '{folderName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false{parentClause}";
+-        listReq.Fields = "files(id, name)";
+-        listReq.Spaces = "drive";
+-
+-        var existing = await listReq.ExecuteAsync(ct);
+-        if (existing.Files != null && existing.Files.Count > 0)
+-            return existing.Files[0].Id;
+-
+-        var folderMeta = new DriveFile
+-        {
+-            Name = folderName,
+-            MimeType = "application/vnd.google-apps.folder",
+-            Parents = parentId != null ? new List<string> { parentId } : null
+-        };
+-
+-        var createReq = _drive.Files.Create(folderMeta);
+-        createReq.Fields = "id";
+-        var created = await createReq.ExecuteAsync(ct);
+-        ActivityLog.Write($"Created Drive folder: {folderName}");
+-        return created.Id;
+-    }
+-
+     /// <param name="isPeriodicPoll">
+     /// True for the background timer. A periodic poll first asks Drive's change feed
+     /// whether anything relevant happened, and skips the full listing when nothing did.
+     /// </param>
++    /// <param name="ct">
++    /// Cancelled when the app is shutting down, so an in-flight sync stops promptly
++    /// instead of being killed mid-write.
++    /// </param>
+     public async Task<SyncResult> SyncNowAsync(bool isPeriodicPoll = false, CancellationToken ct = default)
+     {
+         if (_drive == null)
+-            return new SyncResult { Success = false, Message = "Not connected" };
++            return new SyncResult
++            {
++                Success = false,
++                FailureKind = SyncFailureKind.Auth,
++                Message = "Not connected"
++            };
+ 
+-        if (!await _syncLock.WaitAsync(0, ct))
++        if (!await _syncLock.WaitAsync(0))
+             return new SyncResult { Success = true, Message = "Sync already running..." };
+ 
+         try
+         {
+-            await EnsureDriveFoldersAsync(ct);
+-
+-            if (isPeriodicPoll && !_store.HasPendingLocalChanges())
+-            {
+-                // Cheap check: one changes.list call instead of listing every note file.
+-                if (!await HasRemoteChangesAsync(ct))
+-                    return new SyncResult { Success = true, Message = $"Up to date ({DateTime.Now:HH:mm:ss})" };
+-            }
+-
+-            bool pulledAny = false;
+-            bool pushedAny = false;
+-            var remoteFiles = await ListRemoteNoteFilesAsync(ct);
+-            var localNotes = _store.GetAllNotesForSync().ToDictionary(n => n.Id, n => n);
+-
+-            foreach (var local in localNotes.Values)
+-            {
+-                if (remoteFiles.TryGetValue(local.Id, out var remoteFile))
+-                {
+-                    string? remoteUpdatedUtc = null;
+-                    remoteFile.AppProperties?.TryGetValue(UpdatedPropKey, out remoteUpdatedUtc);
+-
+-                    bool remoteChanged = remoteUpdatedUtc == null || remoteUpdatedUtc != local.LastSyncedUtc;
+-
+-                    if (!local.IsDirty && !remoteChanged)
+-                        continue;
+-
+-                    if (local.IsDirty && !remoteChanged)
+-                    {
+-                        await PushNoteToDriveAsync(local, remoteFile.Id, ct);
+-                        pushedAny = true;
+-                    }
+-                    else if (!local.IsDirty && remoteChanged)
+-                    {
+-                        await PullNoteFromDriveAsync(remoteFile.Id, local.UpdatedAtUtc, ct);
+-                        pulledAny = true;
+-                    }
+-                    else
+-                    {
+-                        if (!local.IsDeleted)
+-                        {
+-                            var conflictCopy = CreateConflictCopy(local);
+-                            _store.SaveNoteFromSync(conflictCopy);
+-                            ActivityLog.Write($"Conflict detected: {local.DisplayTitle}");
+-                            await PushNoteToDriveAsync(conflictCopy, existingDriveFileId: null, ct);
+-                            pushedAny = true;
+-                        }
+-
+-                        await PullNoteFromDriveAsync(remoteFile.Id, local.UpdatedAtUtc, ct);
+-                        pulledAny = true;
+-                    }
+-                }
+-                else if (!local.IsDeleted)
+-                {
+-                    await PushNoteToDriveAsync(local, existingDriveFileId: null, ct);
+-                    pushedAny = true;
+-                }
+-            }
++            var engine = new SyncEngine(_store, this, ActivityLog.Write);
++            var outcome = await engine.RunAsync(isPeriodicPoll, ct);
+ 
+-            foreach (var kvp in remoteFiles)
+-            {
+-                if (localNotes.ContainsKey(kvp.Key)) continue;
++            if (outcome.SkippedAsUpToDate)
++                return new SyncResult { Success = true, Message = $"Up to date ({DateTime.Now:HH:mm:ss})" };
+ 
+-                bool addedVisible = await PullNoteFromDriveAsync(kvp.Value.Id, expectedUtc: null, ct);
+-                if (addedVisible) pulledAny = true;
+-            }
++            var message = $"Synced {DateTime.Now:HH:mm:ss}";
++            if (outcome.MergedNotes > 0)
++                message += $" - {outcome.MergedNotes} merged";
++            if (outcome.FailedNotes > 0)
++                message += $" - {outcome.FailedNotes} note(s) failed";
+ 
+             return new SyncResult
+             {
+                 Success = true,
+-                PulledChanges = pulledAny,
+-                PushedChanges = pushedAny,
+-                Message = $"Synced {DateTime.Now:HH:mm:ss}"
++                PulledChanges = outcome.PulledChanges,
++                PushedChanges = outcome.PushedChanges,
++                MergedNotes = outcome.MergedNotes,
++                FailedNotes = outcome.FailedNotes,
++                Message = message
+             };
+         }
++        catch (OperationCanceledException)
++        {
++            // App is shutting down: leave the change cursor alone so the next launch reconciles.
++            ResetChangeToken();
++            ActivityLog.Write("Sync cancelled");
++            return new SyncResult { Success = false, Message = "Sync cancelled" };
++        }
+         catch (Exception ex)
+         {
+             // Forget the change-feed cursor so the next poll does a full reconciliation
+             // instead of trusting a partially processed change batch.
+             ResetChangeToken();
+-            ActivityLog.Write($"Sync ERROR: {ex.Message}");
++            var kind = ClassifyFailure(ex);
++            ActivityLog.Write($"Sync ERROR ({kind}): {ex.Message}");
+             return new SyncResult
+             {
+                 Success = false,
+-                Message = $"Sync paused (offline or error): {ex.Message}"
++                FailureKind = kind,
++                Message = DescribeFailure(kind, ex)
+             };
+         }
+         finally
+@@ -251,118 +187,65 @@ public class GoogleDriveSyncService
+         }
+     }
+ 
+-    /// <summary>
+-    /// Asks Drive's change feed whether anything relevant changed since the last poll.
+-    /// Falls back to "assume changed" when the change feed is not usable, so the full
+-    /// sync still runs exactly as before.
+-    /// </summary>
+-    private async Task<bool> HasRemoteChangesAsync(CancellationToken ct)
++    /// <summary>Turns a sync exception into a category the UI can act on.</summary>
++    public static SyncFailureKind ClassifyFailure(Exception ex)
+     {
+-        if (_drive == null) return false;
+-        if (_changesApiUnavailable) return true;
+-
+-        try
++        for (var e = ex; e != null; e = e.InnerException)
+         {
+-            if (string.IsNullOrEmpty(_changeToken))
++            if (e is GoogleApiException g)
+             {
+-                // First poll after connecting (or after a failure): establish a baseline.
+-                var start = await _drive.Changes.GetStartPageToken().ExecuteAsync(ct);
+-                SaveChangeToken(start.StartPageTokenValue);
+-                return true;
++                var reasons = g.Error?.Errors != null
++                    ? string.Join(" ", g.Error.Errors.Select(x => x.Reason + " " + x.Message))
++                    : "";
++                return SyncFailureClassifier.Classify((int)g.HttpStatusCode, (g.Message ?? "") + " " + reasons, ex);
+             }
++        }
+ 
+-            bool relevant = false;
+-            string? pageToken = _changeToken;
+-            string? newStartToken = null;
+-
+-            while (!string.IsNullOrEmpty(pageToken))
+-            {
+-                var req = _drive.Changes.List(pageToken);
+-                req.PageSize = 1000;
+-                req.IncludeRemoved = true;
+-                req.Fields = "nextPageToken, newStartPageToken, changes(fileId, removed, file(id, name, mimeType, parents, trashed))";
+-                var res = await req.ExecuteAsync(ct);
++        return SyncFailureClassifier.Classify(null, ex.Message, ex);
++    }
+ 
+-                if (res.Changes != null)
+-                {
+-                    foreach (var change in res.Changes)
+-                    {
+-                        if (IsRelevantChange(change))
+-                            relevant = true;
+-                    }
+-                }
++    private static string DescribeFailure(SyncFailureKind kind, Exception ex) => kind switch
++    {
++        SyncFailureKind.Auth => "Google sign-in expired or access revoked. Click 'Connect Google Drive' to sign in again.",
++        SyncFailureKind.Offline => $"Offline - will retry automatically ({ex.Message})",
++        SyncFailureKind.Quota => $"Google Drive rate limit reached - syncing will resume shortly ({ex.Message})",
++        _ => $"Sync paused (error): {ex.Message}"
++    };
+ 
+-                pageToken = res.NextPageToken;
+-                if (string.IsNullOrEmpty(pageToken))
+-                    newStartToken = res.NewStartPageToken;
+-            }
++    // ----- ISyncBackend -----
+ 
+-            if (!string.IsNullOrEmpty(newStartToken))
+-                SaveChangeToken(newStartToken);
++    public Task EnsureReadyAsync(CancellationToken ct) => EnsureDriveFoldersAsync(ct);
+ 
+-            return relevant;
+-        }
+-        catch (GoogleApiException ex) when (ex.HttpStatusCode == HttpStatusCode.Forbidden ||
+-                                            ex.HttpStatusCode == HttpStatusCode.BadRequest ||
+-                                            ex.HttpStatusCode == HttpStatusCode.NotFound)
++    public async Task<IReadOnlyDictionary<string, RemoteNoteRef>> ListNoteFilesAsync(CancellationToken ct)
++    {
++        var files = await ListRemoteNoteFilesAsync(ct);
++        var map = new Dictionary<string, RemoteNoteRef>();
++        foreach (var kvp in files)
+         {
+-            _changesApiUnavailable = true;
+-            ActivityLog.Write($"Drive change feed unavailable ({ex.Message}); falling back to full sync polls.");
+-            return true;
++            string? updated = null;
++            kvp.Value.AppProperties?.TryGetValue(UpdatedPropKey, out updated);
++            map[kvp.Key] = new RemoteNoteRef(kvp.Value.Id, updated ?? "");
+         }
++        return map;
+     }
+ 
+-    /// <summary>Note files end in ".json"; folder and attachment changes are not interesting here.</summary>
+-    private static bool IsRelevantChange(DriveChange change)
++    public async Task<RemoteNoteDto?> DownloadNoteAsync(string fileId, CancellationToken ct)
+     {
+-        if (change.Removed == true) return true;
+-        var name = change.File?.Name;
+-        if (string.IsNullOrEmpty(name)) return true; // be safe
+-        return name.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+-    }
++        if (_drive == null) throw new InvalidOperationException("Not connected to Google Drive.");
+ 
+-    private void SaveChangeToken(string token)
+-    {
+-        _changeToken = token;
+-        _store.SetSetting(ChangeTokenSettingKey, token);
+-    }
++        using var ms = new MemoryStream();
++        var dl = await _drive.Files.Get(fileId).DownloadAsync(ms, ct);
++        if (dl.Status != DownloadStatus.Completed)
++            throw dl.Exception ?? new IOException("Failed downloading note from Google Drive.");
+ 
+-    private void ResetChangeToken()
+-    {
+-        _changeToken = null;
+-        _store.SetSetting(ChangeTokenSettingKey, null);
++        var json = Encoding.UTF8.GetString(ms.ToArray());
++        return JsonSerializer.Deserialize<RemoteNoteDto>(json);
+     }
+ 
+-    private async Task<Dictionary<string, DriveFile>> ListRemoteNoteFilesAsync(CancellationToken ct)
++    public async Task<string> UploadNoteAsync(NoteItem note, string? existingFileId, CancellationToken ct)
+     {
+-        var map = new Dictionary<string, DriveFile>();
+-        string? pageToken = null;
+-
+-        do
+-        {
+-            var req = _drive!.Files.List();
+-            req.Q = $"'{_notesFolderId}' in parents and trashed = false";
+-            req.Fields = "nextPageToken, files(id, name, appProperties)";
+-            req.PageSize = 200;
+-            req.PageToken = pageToken;
+-
+-            var res = await req.ExecuteAsync(ct);
+-            if (res.Files != null)
+-            {
+-                foreach (var f in res.Files)
+-                {
+-                    if (f.Name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+-                        map[Path.GetFileNameWithoutExtension(f.Name)] = f;
+-                }
+-            }
+-            pageToken = res.NextPageToken;
+-        } while (!string.IsNullOrEmpty(pageToken));
+-
+-        return map;
+-    }
++        if (_drive == null) throw new InvalidOperationException("Not connected to Google Drive.");
+ 
+-    private async Task PushNoteToDriveAsync(NoteItem note, string? existingDriveFileId, CancellationToken ct)
+-    {
+         if (!note.IsDeleted)
+         {
+             foreach (var att in note.Attachments)
+@@ -379,7 +262,7 @@ public class GoogleDriveSyncService
+                     Parents = new List<string> { _attachmentsFolderId! }
+                 };
+ 
+-                var uploadReq = _drive!.Files.Create(attMeta, fileStream, "application/octet-stream");
++                var uploadReq = _drive.Files.Create(attMeta, fileStream, "application/octet-stream");
+                 uploadReq.Fields = "id, webViewLink";
+                 uploadReq.ChunkSize = 2 * 1024 * 1024;
+ 
+@@ -399,35 +282,12 @@ public class GoogleDriveSyncService
+             }
+         }
+ 
+-        var dto = new RemoteNoteDto
+-        {
+-            Id = note.Id,
+-            Title = note.Title,
+-            Content = note.IsDeleted ? "" : note.Content,
+-            UpdatedAtUtc = note.UpdatedAtUtc,
+-            IsDeleted = note.IsDeleted,
+-            Tags = note.IsDeleted ? "" : note.Tags,
+-            ConflictOf = note.IsDeleted ? null : note.ConflictOf,
+-            Links = note.IsDeleted
+-                ? new List<RemoteLinkDto>()
+-                : note.Links.Select(l => new RemoteLinkDto { Id = l.Id, Title = l.Title, Url = l.Url }).ToList(),
+-            Attachments = note.IsDeleted
+-                ? new List<RemoteAttachmentDto>()
+-                : note.Attachments.Select(a => new RemoteAttachmentDto
+-                {
+-                    Id = a.Id,
+-                    FileName = a.FileName,
+-                    DriveFileId = a.DriveFileId,
+-                    WebViewLink = a.WebViewLink
+-                }).ToList()
+-        };
+-
+         var jsonBytes = Encoding.UTF8.GetBytes(
+-            JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true }));
++            JsonSerializer.Serialize(RemoteDtoFactory.ToRemoteDto(note), new JsonSerializerOptions { WriteIndented = true }));
+         using var jsonStream = new MemoryStream(jsonBytes);
+ 
+         string finalDriveId;
+-        if (string.IsNullOrEmpty(existingDriveFileId))
++        if (string.IsNullOrEmpty(existingFileId))
+         {
+             var meta = new DriveFile
+             {
+@@ -435,7 +295,7 @@ public class GoogleDriveSyncService
+                 Parents = new List<string> { _notesFolderId! },
+                 AppProperties = new Dictionary<string, string> { [UpdatedPropKey] = note.UpdatedAtUtc }
+             };
+-            var createReq = _drive!.Files.Create(meta, jsonStream, "application/json");
++            var createReq = _drive.Files.Create(meta, jsonStream, "application/json");
+             createReq.Fields = "id";
+             var prog = await createReq.UploadAsync(ct);
+             if (prog.Status != UploadStatus.Completed)
+@@ -450,105 +310,32 @@ public class GoogleDriveSyncService
+                 Name = $"{note.Id}.json",
+                 AppProperties = new Dictionary<string, string> { [UpdatedPropKey] = note.UpdatedAtUtc }
+             };
+-            var updateReq = _drive!.Files.Update(meta, existingDriveFileId, jsonStream, "application/json");
++            var updateReq = _drive.Files.Update(meta, existingFileId, jsonStream, "application/json");
+             updateReq.Fields = "id";
+             var prog = await updateReq.UploadAsync(ct);
+             if (prog.Status != UploadStatus.Completed)
+                 throw prog.Exception ?? new IOException("Failed updating note on Google Drive.");
+ 
+-            finalDriveId = existingDriveFileId;
++            finalDriveId = existingFileId;
+         }
+ 
+-        _store.MarkNoteSynced(note.Id, note.UpdatedAtUtc, finalDriveId);
+         ActivityLog.Write(note.IsDeleted
+             ? $"Uploaded deletion: {note.DisplayTitle}"
+             : $"Uploaded note: {note.DisplayTitle}");
++        return finalDriveId;
+     }
+ 
+-    private async Task<bool> PullNoteFromDriveAsync(string remoteFileId, string? expectedUtc, CancellationToken ct)
++    public async Task DownloadAttachmentAsync(string fileId, string destinationPath, CancellationToken ct)
+     {
+-        using var ms = new MemoryStream();
+-        var dl = await _drive!.Files.Get(remoteFileId).DownloadAsync(ms, ct);
+-        if (dl.Status != DownloadStatus.Completed)
+-            throw dl.Exception ?? new IOException("Failed downloading note from Google Drive.");
+-
+-        var json = Encoding.UTF8.GetString(ms.ToArray());
+-        var dto = JsonSerializer.Deserialize<RemoteNoteDto>(json);
+-        if (dto == null || string.IsNullOrEmpty(dto.Id)) return false;
+-
+-        var attachments = new List<NoteAttachment>();
+-        if (!dto.IsDeleted)
+-        {
+-            foreach (var rAtt in dto.Attachments ?? new List<RemoteAttachmentDto>())
+-            {
+-                var safeName = LocalStore.SanitizeFileName(rAtt.FileName);
+-                var localPath = Path.Combine(LocalStore.AttachmentsFolder, $"{rAtt.Id}_{safeName}");
+-
+-                if (!File.Exists(localPath) && !string.IsNullOrEmpty(rAtt.DriveFileId))
+-                {
+-                    try
+-                    {
+-                        await DownloadAttachmentFileAsync(rAtt.DriveFileId, localPath, ct);
+-                        ActivityLog.Write($"Downloaded attachment: {safeName}");
+-                    }
+-                    catch (Exception ex)
+-                    {
+-                        ActivityLog.Write($"Attachment download failed ({safeName}): {ex.Message}");
+-                    }
+-                }
+-
+-                attachments.Add(new NoteAttachment
+-                {
+-                    Id = rAtt.Id,
+-                    NoteId = dto.Id,
+-                    FileName = safeName,
+-                    LocalPath = localPath,
+-                    DriveFileId = rAtt.DriveFileId,
+-                    WebViewLink = rAtt.WebViewLink
+-                });
+-            }
+-        }
+-
+-        var syncedNote = new NoteItem
+-        {
+-            Id = dto.Id,
+-            Title = dto.Title,
+-            Content = dto.Content,
+-            Tags = dto.Tags ?? "",
+-            ConflictOf = dto.ConflictOf,
+-            UpdatedAtUtc = dto.UpdatedAtUtc,
+-            LastSyncedUtc = dto.UpdatedAtUtc,
+-            IsDirty = false,
+-            IsDeleted = dto.IsDeleted,
+-            DriveFileId = remoteFileId,
+-            Links = (dto.Links ?? new List<RemoteLinkDto>()).Select(l => new NoteLink
+-            {
+-                Id = l.Id,
+-                NoteId = dto.Id,
+-                Title = l.Title,
+-                Url = l.Url
+-            }).ToList(),
+-            Attachments = attachments
+-        };
+-
+-        if (_store.GetNoteById(dto.Id)?.UpdatedAtUtc != expectedUtc) return false;
+-
+-        _store.SaveNoteFromSync(syncedNote);
+-        ActivityLog.Write(dto.IsDeleted
+-            ? $"Downloaded deletion: {dto.Title}"
+-            : $"Downloaded note: {dto.Title}");
+-        return !dto.IsDeleted;
+-    }
++        if (_drive == null) throw new InvalidOperationException("Not connected to Google Drive.");
+ 
+-    private async Task DownloadAttachmentFileAsync(string driveFileId, string destinationPath, CancellationToken ct)
+-    {
+         var tempPath = destinationPath + ".tmp";
+         bool ok;
+         Exception? error = null;
+ 
+         using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+         {
+-            var dl = await _drive!.Files.Get(driveFileId).DownloadAsync(fs, ct);
++            var dl = await _drive.Files.Get(fileId).DownloadAsync(fs, ct);
+             ok = dl.Status == DownloadStatus.Completed;
+             error = dl.Exception;
+         }
+@@ -562,38 +349,154 @@ public class GoogleDriveSyncService
+         File.Move(tempPath, destinationPath, overwrite: true);
+     }
+ 
+-    private static NoteItem CreateConflictCopy(NoteItem original)
++    public void ResetChangeCursor() => ResetChangeToken();
++
++    // ----- Drive helpers -----
++
++    private async Task EnsureDriveFoldersAsync(CancellationToken ct)
++    {
++        if (_drive == null) throw new InvalidOperationException("Not connected to Google Drive.");
++        if (!string.IsNullOrEmpty(_notesFolderId) && !string.IsNullOrEmpty(_attachmentsFolderId))
++            return;
++
++        var rootId = await FindOrCreateFolderAsync(RootFolderName, parentId: null, ct);
++        _notesFolderId = await FindOrCreateFolderAsync(NotesFolderName, rootId, ct);
++        _attachmentsFolderId = await FindOrCreateFolderAsync(AttachmentsFolderName, rootId, ct);
++    }
++
++    private async Task<string> FindOrCreateFolderAsync(string folderName, string? parentId, CancellationToken ct)
++    {
++        var listReq = _drive!.Files.List();
++        var parentClause = parentId != null ? $" and '{parentId}' in parents" : "";
++        listReq.Q = $"name = '{folderName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false{parentClause}";
++        listReq.Fields = "files(id, name)";
++        listReq.Spaces = "drive";
++
++        var existing = await listReq.ExecuteAsync(ct);
++        if (existing.Files != null && existing.Files.Count > 0)
++            return existing.Files[0].Id;
++
++        var folderMeta = new DriveFile
++        {
++            Name = folderName,
++            MimeType = "application/vnd.google-apps.folder",
++            Parents = parentId != null ? new List<string> { parentId } : null
++        };
++
++        var createReq = _drive.Files.Create(folderMeta);
++        createReq.Fields = "id";
++        var created = await createReq.ExecuteAsync(ct);
++        ActivityLog.Write($"Created Drive folder: {folderName}");
++        return created.Id;
++    }
++
++    /// <summary>
++    /// Asks Drive's change feed whether anything relevant changed since the last poll.
++    /// Falls back to "assume changed" when the change feed is not usable, so the full
++    /// sync still runs exactly as before.
++    /// </summary>
++    public async Task<bool> HasRemoteChangesAsync(CancellationToken ct)
+     {
+-        var newNoteId = Guid.NewGuid().ToString();
+-        var now = DateTime.UtcNow.ToString("O");
++        if (_drive == null) return false;
++        if (_changesApiUnavailable) return true;
+ 
+-        return new NoteItem
++        try
+         {
+-            Id = newNoteId,
+-            Title = $"{original.DisplayTitle} (Conflict copy - {Environment.MachineName})",
+-            Content = original.Content,
+-            Tags = original.Tags,
+-            UpdatedAtUtc = now,
+-            LastSyncedUtc = null,
+-            IsDirty = true,
+-            IsDeleted = false,
+-            ConflictOf = original.Id,
+-            Links = original.Links.Select(l => new NoteLink
++            if (string.IsNullOrEmpty(_changeToken))
+             {
+-                Id = Guid.NewGuid().ToString(),
+-                NoteId = newNoteId,
+-                Title = l.Title,
+-                Url = l.Url
+-            }).ToList(),
+-            Attachments = original.Attachments.Select(a => new NoteAttachment
++                // First poll after connecting (or after a failure): establish a baseline.
++                var start = await _drive.Changes.GetStartPageToken().ExecuteAsync(ct);
++                SaveChangeToken(start.StartPageTokenValue);
++                return true;
++            }
++
++            bool relevant = false;
++            string? pageToken = _changeToken;
++            string? newStartToken = null;
++
++            while (!string.IsNullOrEmpty(pageToken))
+             {
+-                Id = Guid.NewGuid().ToString(),
+-                NoteId = newNoteId,
+-                FileName = a.FileName,
+-                LocalPath = a.LocalPath,
+-                DriveFileId = a.DriveFileId,
+-                WebViewLink = a.WebViewLink
+-            }).ToList()
+-        };
++                var req = _drive.Changes.List(pageToken);
++                req.PageSize = 1000;
++                req.IncludeRemoved = true;
++                req.Fields = "nextPageToken, newStartPageToken, changes(fileId, removed, file(id, name, mimeType, parents, trashed))";
++                var res = await req.ExecuteAsync(ct);
++
++                if (res.Changes != null)
++                {
++                    foreach (var change in res.Changes)
++                    {
++                        if (IsRelevantChange(change))
++                            relevant = true;
++                    }
++                }
++
++                pageToken = res.NextPageToken;
++                if (string.IsNullOrEmpty(pageToken))
++                    newStartToken = res.NewStartPageToken;
++            }
++
++            if (!string.IsNullOrEmpty(newStartToken))
++                SaveChangeToken(newStartToken);
++
++            return relevant;
++        }
++        catch (GoogleApiException ex) when (ex.HttpStatusCode == HttpStatusCode.Forbidden ||
++                                            ex.HttpStatusCode == HttpStatusCode.BadRequest ||
++                                            ex.HttpStatusCode == HttpStatusCode.NotFound)
++        {
++            _changesApiUnavailable = true;
++            ActivityLog.Write($"Drive change feed unavailable ({ex.Message}); falling back to full sync polls.");
++            return true;
++        }
+     }
+-}
+\ No newline at end of file
++
++    /// <summary>Note files end in ".json"; folder and attachment changes are not interesting here.</summary>
++    private static bool IsRelevantChange(DriveChange change)
++    {
++        if (change.Removed == true) return true;
++        var name = change.File?.Name;
++        if (string.IsNullOrEmpty(name)) return true; // be safe
++        return name.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
++    }
++
++    private void SaveChangeToken(string token)
++    {
++        _changeToken = token;
++        _store.SetSetting(ChangeTokenSettingKey, token);
++    }
++
++    private void ResetChangeToken()
++    {
++        _changeToken = null;
++        _store.SetSetting(ChangeTokenSettingKey, null);
++    }
++
++    private async Task<Dictionary<string, DriveFile>> ListRemoteNoteFilesAsync(CancellationToken ct)
++    {
++        var map = new Dictionary<string, DriveFile>();
++        string? pageToken = null;
++
++        do
++        {
++            var req = _drive!.Files.List();
++            req.Q = $"'{_notesFolderId}' in parents and trashed = false";
++            req.Fields = "nextPageToken, files(id, name, appProperties)";
++            req.PageSize = 200;
++            req.PageToken = pageToken;
++
++            var res = await req.ExecuteAsync(ct);
++            if (res.Files != null)
++            {
++                foreach (var f in res.Files)
++                {
++                    if (f.Name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
++                        map[Path.GetFileNameWithoutExtension(f.Name)] = f;
++                }
++            }
++            pageToken = res.NextPageToken;
++        } while (!string.IsNullOrEmpty(pageToken));
++
++        return map;
++    }
++}
+diff --git a/MainWindow.xaml.cs b/MainWindow.xaml.cs
+index f1a0a2d..b5d0070 100644
+--- a/MainWindow.xaml.cs
++++ b/MainWindow.xaml.cs
+@@ -28,6 +28,8 @@ public partial class MainWindow : Window
+     private WinForms.NotifyIcon? _trayIcon;
+     private bool _isExiting;
+     private bool _balloonShown;
++    private bool _authExpiredNotified;
++    private readonly CancellationTokenSource _lifetimeCts = new();
+     private readonly bool _startMinimized;
+     private AppSettings _settings;
+ 
+@@ -87,7 +89,7 @@ public partial class MainWindow : Window
+                 {
+                     SyncStatusText.Text = "Connecting to Google Drive...";
+                     ActivityLog.Write("Auto-connecting to Google Drive");
+-                    await _syncService.ConnectAsync(creds);
++                    await _syncService.ConnectAsync(creds, _lifetimeCts.Token);
+                     UpdateGoogleUiState();
+                     _periodicSyncTimer.Start();
+                     await TriggerBackgroundSyncAsync();
+@@ -170,12 +172,25 @@ public partial class MainWindow : Window
+     private void ExitApplication()
+     {
+         _isExiting = true;
++        CancelBackgroundSync();
+         FlushCurrentNoteToSqlite();
+         CleanupTray();
+         ActivityLog.Write("Application exiting");
+         Application.Current.Shutdown();
+     }
+ 
++    /// <summary>Stops any in-flight sync or sign-in promptly when the app is shutting down.</summary>
++    private void CancelBackgroundSync()
++    {
++        _periodicSyncTimer?.Stop();
++        try
++        {
++            if (!_lifetimeCts.IsCancellationRequested)
++                _lifetimeCts.Cancel();
++        }
++        catch (ObjectDisposedException) { }
++    }
++
+     private void Window_Closing(object sender, CancelEventArgs e)
+     {
+         FlushCurrentNoteToSqlite();
+@@ -190,6 +205,7 @@ public partial class MainWindow : Window
+ 
+     private void Window_Closed(object sender, EventArgs e)
+     {
++        CancelBackgroundSync();
+         if (!_isExiting)
+         {
+             CleanupTray();
+@@ -315,16 +331,14 @@ public partial class MainWindow : Window
+ 
+     private void RefreshNotesList(string? selectNoteId)
+     {
+-        var allNotes = _store.GetVisibleNotes();
+-        RebuildTagFilter(allNotes);
+-
+         var search = SearchBox.Text.Trim();
+-        var notes = allNotes.Where(n =>
+-                (search.Length == 0 ||
+-                 n.Title.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+-                 n.Content.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+-                 n.Tags.Contains(search, StringComparison.OrdinalIgnoreCase)) &&
+-                (_tagFilter == null || n.TagList.Contains(_tagFilter, StringComparer.OrdinalIgnoreCase)))
++
++        // Unfiltered list only feeds the tag dropdown so the available tags stay stable while searching.
++        RebuildTagFilter(_store.GetVisibleNotes());
++
++        // Single search path: SQLite FTS5 (title, body and tags), then the in-memory tag filter.
++        var notes = _store.GetVisibleNotes(search.Length == 0 ? null : search)
++            .Where(n => _tagFilter == null || n.TagList.Contains(_tagFilter, StringComparer.OrdinalIgnoreCase))
+             .ToList();
+ 
+         var targetId = selectNoteId ?? _currentNote?.Id;
+@@ -462,16 +476,45 @@ public partial class MainWindow : Window
+     {
+         FlushCurrentNoteToSqlite();
+         if (!_syncService.IsConnected) return;
++        if (_lifetimeCts.IsCancellationRequested) return;
+ 
+         SyncStatusText.Text = "Syncing with Google Drive...";
+         UpdateTrayStatus("Syncing...");
+-        var result = await _syncService.SyncNowAsync(isPeriodicPoll);
++
++        SyncResult result;
++        try
++        {
++            result = await _syncService.SyncNowAsync(isPeriodicPoll, _lifetimeCts.Token);
++        }
++        catch (OperationCanceledException)
++        {
++            return;
++        }
++
++        if (_lifetimeCts.IsCancellationRequested) return;
++
+         SyncStatusText.Text = result.Message;
+         UpdateTrayStatus(result.Success ? "Synced" : "Sync failed");
+         TransferBar.Visibility = Visibility.Collapsed;
+         TransferText.Text = "";
+         UpdateConflictButton();
+ 
++        if (!result.Success && result.FailureKind == SyncFailureKind.Auth)
++        {
++            // Sign-in expired or access revoked: polling cannot recover, stop it and tell the user once.
++            _periodicSyncTimer.Stop();
++            ActivityLog.Write("Google sign-in expired - background sync stopped until you reconnect.");
++            if (!isPeriodicPoll && !_authExpiredNotified)
++            {
++                _authExpiredNotified = true;
++                MessageBox.Show(
++                    "Your Google Drive sign-in expired or access was revoked.\n\n" +
++                    "Click 'Connect Google Drive' to sign in again.",
++                    "Google Drive sign-in needed", MessageBoxButton.OK, MessageBoxImage.Warning);
++            }
++            return;
++        }
++
+         if (isPeriodicPoll)
+             ApplyIdleBackoff(result);
+         else
+@@ -507,13 +550,13 @@ public partial class MainWindow : Window
+ 
+     /// <summary>
+     /// Background polling slows down when nothing is happening: after three idle
+-    /// periodic syncs the interval grows by 1.5x per idle poll, up to five minutes.
+-    /// Any local edit, manual sync or remote change resets it to the user's setting.
++    /// (or failed) periodic syncs the interval grows by 1.5x per idle poll, up to five
++    /// minutes. Any local edit, manual sync or successful change resets it to the user's setting.
+     /// </summary>
+     private void ApplyIdleBackoff(SyncResult result)
+     {
+-        bool idle = result.Success && !result.PulledChanges && !result.PushedChanges;
+-        if (!idle)
++        bool progressed = result.Success && (result.PulledChanges || result.PushedChanges);
++        if (progressed)
+         {
+             ResetPollBackoff();
+             return;
+@@ -713,11 +756,16 @@ public partial class MainWindow : Window
+             GoogleBtn.IsEnabled = false;
+             SyncStatusText.Text = "Waiting for Google sign-in in browser...";
+             ActivityLog.Write("Connecting to Google Drive");
+-            await _syncService.ConnectAsync(credsPath);
++            await _syncService.ConnectAsync(credsPath, _lifetimeCts.Token);
++            _authExpiredNotified = false;
+             UpdateGoogleUiState();
+             _periodicSyncTimer.Start();
+             await TriggerBackgroundSyncAsync();
+         }
++        catch (OperationCanceledException)
++        {
++            // App is closing while the sign-in was in progress.
++        }
+         catch (Exception ex)
+         {
+             ActivityLog.Write($"Google connect error: {ex.Message}");
+diff --git a/LocalStore.Conflicts.cs b/NotesSyncApp.Core/LocalStore.Conflicts.cs
+similarity index 100%
+rename from LocalStore.Conflicts.cs
+rename to NotesSyncApp.Core/LocalStore.Conflicts.cs
+diff --git a/LocalStore.cs b/NotesSyncApp.Core/LocalStore.cs
+similarity index 76%
+rename from LocalStore.cs
+rename to NotesSyncApp.Core/LocalStore.cs
+index 494ad72..e93b465 100644
+--- a/LocalStore.cs
++++ b/NotesSyncApp.Core/LocalStore.cs
+@@ -3,7 +3,7 @@ using Microsoft.Data.Sqlite;
+ 
+ namespace NotesSyncApp;
+ 
+-public partial class LocalStore
++public partial class LocalStore : ISyncLocalStore
+ {
+     public static readonly string AppDataRoot =
+         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NotesSyncApp");
+@@ -14,19 +14,27 @@ public partial class LocalStore
+     public static readonly string SavedCredentialsPath = Path.Combine(AppDataRoot, "credentials.json");
+ 
+     private const string NoteSelect =
+-        "SELECT Id, Title, Content, UpdatedAtUtc, LastSyncedUtc, IsDirty, IsDeleted, DriveFileId, Tags, ConflictOf FROM Notes";
++        "SELECT Id, Title, Content, UpdatedAtUtc, LastSyncedUtc, IsDirty, IsDeleted, DriveFileId, Tags, ConflictOf, SyncBase FROM Notes";
+ 
+     private readonly string _connectionString;
+ 
+-    public LocalStore()
++    /// <summary>Root folder of this store (defaults to %LocalAppData%\NotesSyncApp; tests pass a temp folder).</summary>
++    public string RootPath { get; }
++    public string DbPath { get; }
++    public string AttachmentsPath { get; }
++
++    public LocalStore(string? rootPath = null)
+     {
+-        Directory.CreateDirectory(AppDataRoot);
+-        Directory.CreateDirectory(AttachmentsFolder);
++        RootPath = rootPath ?? AppDataRoot;
++        DbPath = Path.Combine(RootPath, "notes.db");
++        AttachmentsPath = Path.Combine(RootPath, "Attachments");
++
++        Directory.CreateDirectory(RootPath);
++        Directory.CreateDirectory(AttachmentsPath);
+ 
+-        var dbPath = DatabasePath;
+         // WAL keeps readers and the periodic backup from blocking the UI writer;
+         // Default Timeout retries commands that hit a locked database (seconds).
+-        _connectionString = $"Data Source={dbPath};Default Timeout=5";
++        _connectionString = $"Data Source={DbPath};Default Timeout=5";
+         InitializeDatabase();
+     }
+ 
+@@ -93,6 +101,7 @@ public partial class LocalStore
+ 
+         EnsureColumn(conn, "Notes", "Tags", "TEXT NOT NULL DEFAULT ''");
+         EnsureColumn(conn, "Notes", "ConflictOf", "TEXT");
++        EnsureColumn(conn, "Notes", "SyncBase", "TEXT");
+ 
+         using (var idx = conn.CreateCommand())
+         {
+@@ -104,6 +113,55 @@ public partial class LocalStore
+                 """;
+             idx.ExecuteNonQuery();
+         }
++
++        InitializeFullTextSearch(conn);
++    }
++
++    /// <summary>
++    /// FTS5 index over Title / Content / Tags, kept in sync by triggers. Existing
++    /// databases are back-filled once ("rebuild") when the virtual table is first created.
++    /// </summary>
++    private static void InitializeFullTextSearch(SqliteConnection conn)
++    {
++        bool existed;
++        using (var check = conn.CreateCommand())
++        {
++            check.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'NotesSearch';";
++            existed = Convert.ToInt64(check.ExecuteScalar()) > 0;
++        }
++
++        using (var cmd = conn.CreateCommand())
++        {
++            cmd.CommandText = """
++                CREATE VIRTUAL TABLE IF NOT EXISTS NotesSearch USING fts5(
++                    Title, Content, Tags, content='Notes', content_rowid='rowid');
++
++                CREATE TRIGGER IF NOT EXISTS Notes_ai AFTER INSERT ON Notes BEGIN
++                    INSERT INTO NotesSearch(rowid, Title, Content, Tags)
++                    VALUES (new.rowid, new.Title, new.Content, new.Tags);
++                END;
++
++                CREATE TRIGGER IF NOT EXISTS Notes_ad AFTER DELETE ON Notes BEGIN
++                    INSERT INTO NotesSearch(NotesSearch, rowid, Title, Content, Tags)
++                    VALUES ('delete', old.rowid, old.Title, old.Content, old.Tags);
++                END;
++
++                CREATE TRIGGER IF NOT EXISTS Notes_au AFTER UPDATE ON Notes BEGIN
++                    INSERT INTO NotesSearch(NotesSearch, rowid, Title, Content, Tags)
++                    VALUES ('delete', old.rowid, old.Title, old.Content, old.Tags);
++                    INSERT INTO NotesSearch(rowid, Title, Content, Tags)
++                    VALUES (new.rowid, new.Title, new.Content, new.Tags);
++                END;
++                """;
++            cmd.ExecuteNonQuery();
++        }
++
++        if (!existed)
++        {
++            using var rebuild = conn.CreateCommand();
++            rebuild.CommandText = "INSERT INTO NotesSearch(NotesSearch) VALUES('rebuild');";
++            rebuild.ExecuteNonQuery();
++        }
+     }
+ 
+     private static void EnsureColumn(SqliteConnection conn, string table, string column, string definition)
+@@ -165,20 +223,42 @@ public partial class LocalStore
+         using var conn = OpenConnection();
+         using var cmd = conn.CreateCommand();
+ 
+-        if (string.IsNullOrWhiteSpace(search))
++        var ftsQuery = string.IsNullOrWhiteSpace(search) ? null : BuildFtsQuery(search);
++        if (ftsQuery == null && !string.IsNullOrWhiteSpace(search))
++        {
++            // The search text contains no word characters (e.g. just punctuation): nothing can match.
++            return new List<NoteItem>();
++        }
++
++        if (ftsQuery == null)
+         {
+             cmd.CommandText = NoteSelect + " WHERE IsDeleted = 0 ORDER BY UpdatedAtUtc DESC;";
+         }
+         else
+         {
++            // Full-text search through the FTS5 index (prefix match on every term).
+             cmd.CommandText = NoteSelect +
+-                " WHERE IsDeleted = 0 AND (Title LIKE $q OR Content LIKE $q OR Tags LIKE $q) ORDER BY UpdatedAtUtc DESC;";
+-            cmd.Parameters.AddWithValue("$q", $"%{search.Trim()}%");
++                " WHERE IsDeleted = 0 AND rowid IN (SELECT rowid FROM NotesSearch WHERE NotesSearch MATCH $q) ORDER BY UpdatedAtUtc DESC;";
++            cmd.Parameters.AddWithValue("$q", ftsQuery);
+         }
+ 
+         return ReadNotes(conn, cmd, includeChildren: false);
+     }
+ 
++    /// <summary>
++    /// Builds an FTS5 MATCH expression from free text: every word term becomes a quoted prefix
++    /// query. Returns null when the text has no word characters at all.
++    /// </summary>
++    private static string? BuildFtsQuery(string raw)
++    {
++        var terms = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
++            .Where(t => t.Any(char.IsLetterOrDigit))
++            .Select(t => "\"" + t.Replace("\"", "\"\"") + "\"*")
++            .ToList();
++        if (terms.Count == 0) return null;
++        return string.Join(" AND ", terms);
++    }
++
+     public List<NoteItem> GetAllNotesForSync()
+     {
+         using var conn = OpenConnection();
+@@ -224,7 +304,8 @@ public partial class LocalStore
+                     IsDeleted = reader.GetInt32(6) != 0,
+                     DriveFileId = reader.IsDBNull(7) ? null : reader.GetString(7),
+                     Tags = reader.IsDBNull(8) ? "" : reader.GetString(8),
+-                    ConflictOf = reader.IsDBNull(9) ? null : reader.GetString(9)
++                    ConflictOf = reader.IsDBNull(9) ? null : reader.GetString(9),
++                    SyncBase = reader.IsDBNull(10) ? null : reader.GetString(10)
+                 });
+             }
+         }
+@@ -296,6 +377,7 @@ public partial class LocalStore
+             note.LastSyncedUtc = null;
+             note.DriveFileId = null;
+             note.IsDeleted = false;
++            note.SyncBase = null;
+             foreach (var l in note.Links) { l.Id = Guid.NewGuid().ToString(); l.NoteId = note.Id; }
+             foreach (var a in note.Attachments) { a.Id = Guid.NewGuid().ToString(); a.NoteId = note.Id; }
+         }
+@@ -303,6 +385,7 @@ public partial class LocalStore
+         {
+             note.LastSyncedUtc = saved.LastSyncedUtc;
+             note.DriveFileId = saved.DriveFileId;
++            note.SyncBase = saved.SyncBase;
+             foreach (var a in note.Attachments)
+             {
+                 var old = saved.Attachments.FirstOrDefault(x => x.Id == a.Id);
+@@ -345,8 +428,8 @@ public partial class LocalStore
+         {
+             cmd.Transaction = tx;
+             cmd.CommandText = """
+-                INSERT INTO Notes (Id, Title, Content, UpdatedAtUtc, LastSyncedUtc, IsDirty, IsDeleted, DriveFileId, Tags, ConflictOf)
+-                VALUES ($id, $title, $content, $updated, $synced, $dirty, $deleted, $driveId, $tags, $conflictOf)
++                INSERT INTO Notes (Id, Title, Content, UpdatedAtUtc, LastSyncedUtc, IsDirty, IsDeleted, DriveFileId, Tags, ConflictOf, SyncBase)
++                VALUES ($id, $title, $content, $updated, $synced, $dirty, $deleted, $driveId, $tags, $conflictOf, $syncBase)
+                 ON CONFLICT(Id) DO UPDATE SET
+                     Title = excluded.Title,
+                     Content = excluded.Content,
+@@ -356,7 +439,8 @@ public partial class LocalStore
+                     IsDeleted = excluded.IsDeleted,
+                     DriveFileId = COALESCE(excluded.DriveFileId, Notes.DriveFileId),
+                     Tags = excluded.Tags,
+-                    ConflictOf = excluded.ConflictOf;
++                    ConflictOf = excluded.ConflictOf,
++                    SyncBase = COALESCE(excluded.SyncBase, Notes.SyncBase);
+                 """;
+             cmd.Parameters.AddWithValue("$id", note.Id);
+             cmd.Parameters.AddWithValue("$title", note.Title);
+@@ -368,6 +452,7 @@ public partial class LocalStore
+             cmd.Parameters.AddWithValue("$driveId", (object?)note.DriveFileId ?? DBNull.Value);
+             cmd.Parameters.AddWithValue("$tags", note.Tags ?? "");
+             cmd.Parameters.AddWithValue("$conflictOf", (object?)note.ConflictOf ?? DBNull.Value);
++            cmd.Parameters.AddWithValue("$syncBase", (object?)note.SyncBase ?? DBNull.Value);
+             cmd.ExecuteNonQuery();
+         }
+ 
+@@ -434,7 +519,7 @@ public partial class LocalStore
+         cmd.ExecuteNonQuery();
+     }
+ 
+-    public void MarkNoteSynced(string noteId, string uploadedUpdatedAtUtc, string driveFileId)
++    public void MarkNoteSynced(string noteId, string uploadedUpdatedAtUtc, string driveFileId, string? syncBase)
+     {
+         using var conn = OpenConnection();
+         using var cmd = conn.CreateCommand();
+@@ -442,22 +527,29 @@ public partial class LocalStore
+             UPDATE Notes
+             SET IsDirty = CASE WHEN UpdatedAtUtc = $uploadedUtc THEN 0 ELSE 1 END,
+                 LastSyncedUtc = $uploadedUtc,
+-                DriveFileId = $driveId
++                DriveFileId = $driveId,
++                SyncBase = COALESCE($syncBase, SyncBase)
+             WHERE Id = $id;
+             """;
+         cmd.Parameters.AddWithValue("$uploadedUtc", uploadedUpdatedAtUtc);
+         cmd.Parameters.AddWithValue("$driveId", driveFileId);
++        cmd.Parameters.AddWithValue("$syncBase", (object?)syncBase ?? DBNull.Value);
+         cmd.Parameters.AddWithValue("$id", noteId);
+         cmd.ExecuteNonQuery();
+     }
+ 
+     public static string SanitizeFileName(string fileName)
+     {
+-        var justName = Path.GetFileName(fileName);
++        // Treat both separators as path separators so the result is safe on Windows
++        // and when the code runs on Unix-based test runners.
++        var justName = Path.GetFileName((fileName ?? "").Replace('\\', '/'));
+         foreach (var c in Path.GetInvalidFileNameChars())
+         {
+             justName = justName.Replace(c, '_');
+         }
+-        return string.IsNullOrWhiteSpace(justName) ? "attachment.bin" : justName;
++        justName = justName.Trim();
++        if (string.IsNullOrWhiteSpace(justName) || justName is "." or "..")
++            return "attachment.bin";
++        return justName;
+     }
+ }
+\ No newline at end of file
+diff --git a/MarkdownRenderer.cs b/NotesSyncApp.Core/MarkdownRenderer.cs
+similarity index 75%
+rename from MarkdownRenderer.cs
+rename to NotesSyncApp.Core/MarkdownRenderer.cs
+index 90846f4..a6d37df 100644
+--- a/MarkdownRenderer.cs
++++ b/NotesSyncApp.Core/MarkdownRenderer.cs
+@@ -1,3 +1,4 @@
++using System.Text.RegularExpressions;
+ using Markdig;
+ 
+ namespace NotesSyncApp;
+@@ -9,9 +10,16 @@ public static class MarkdownRenderer
+         .DisableHtml()
+         .Build();
+ 
++    // Markdown links/images can carry active-content URLs (javascript:, vbscript:, data:).
++    // The preview is rendered in a WebView2 that may navigate to any URL, so neutralise them.
++    private static readonly Regex UnsafeUrlPattern = new(
++        @"(?<attr>\b(?:href|src))\s*=\s*(?<q>[""'])\s*(?:javascript|vbscript|data)\s*:[^""']*\k<q>",
++        RegexOptions.IgnoreCase | RegexOptions.Compiled);
++
+     public static string ToHtmlDocument(string markdown, bool dark)
+     {
+         var body = Markdown.ToHtml(markdown ?? "", Pipeline);
++        body = UnsafeUrlPattern.Replace(body, m => $"{m.Groups["attr"].Value}={m.Groups["q"].Value}#{m.Groups["q"].Value}");
+ 
+         var (bg, fg, muted, border, codeBg, link) = dark
+             ? ("#2B2B2B", "#EDEDED", "#A0A0A0", "#4A4A4A", "#1E1E1E", "#6CB4FF")
+diff --git a/Models.cs b/NotesSyncApp.Core/Models.cs
+similarity index 73%
+rename from Models.cs
+rename to NotesSyncApp.Core/Models.cs
+index e88f503..4551ee7 100644
+--- a/Models.cs
++++ b/NotesSyncApp.Core/Models.cs
+@@ -1,5 +1,7 @@
+ namespace NotesSyncApp;
+ 
++using System.Text.Json;
++
+ public class NoteItem
+ {
+     public string Id { get; set; } = Guid.NewGuid().ToString();
+@@ -13,6 +15,13 @@ public class NoteItem
+     public string Tags { get; set; } = "";
+     public string? ConflictOf { get; set; }
+ 
++    /// <summary>
++    /// JSON snapshot (title/content/tags) of the version that was last synced with the
++    /// remote. Used as the common ancestor for three-way merges; null for notes that
++    /// have never been synced or that predate this column.
++    /// </summary>
++    public string? SyncBase { get; set; }
++
+     public List<NoteLink> Links { get; set; } = new();
+     public List<NoteAttachment> Attachments { get; set; } = new();
+ 
+@@ -87,4 +96,30 @@ public class RemoteAttachmentDto
+     public string? WebViewLink { get; set; }
+ }
+ 
+-public record TransferProgress(string FileName, long BytesDone, long TotalBytes, bool Completed);
+\ No newline at end of file
++public record TransferProgress(string FileName, long BytesDone, long TotalBytes, bool Completed);
++
++/// <summary>
++/// The fields of a note that participate in sync merges, captured at the last successful sync.
++/// </summary>
++public sealed class NoteBaseSnapshot
++{
++    public string Title { get; set; } = "";
++    public string Content { get; set; } = "";
++    public string Tags { get; set; } = "";
++
++    public static string Serialize(NoteItem note) =>
++        JsonSerializer.Serialize(new NoteBaseSnapshot { Title = note.Title, Content = note.Content, Tags = note.Tags });
++
++    public static NoteBaseSnapshot? TryParse(string? json)
++    {
++        if (string.IsNullOrWhiteSpace(json)) return null;
++        try
++        {
++            return JsonSerializer.Deserialize<NoteBaseSnapshot>(json);
++        }
++        catch (JsonException)
++        {
++            return null;
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/NotesSyncApp.Core/NotesSyncApp.Core.csproj b/NotesSyncApp.Core/NotesSyncApp.Core.csproj
+new file mode 100644
+index 0000000..d27543a
+--- /dev/null
++++ b/NotesSyncApp.Core/NotesSyncApp.Core.csproj
+@@ -0,0 +1,16 @@
++<Project Sdk="Microsoft.NET.Sdk">
++
++  <PropertyGroup>
++    <TargetFramework>net8.0</TargetFramework>
++    <Nullable>enable</Nullable>
++    <ImplicitUsings>enable</ImplicitUsings>
++    <RootNamespace>NotesSyncApp</RootNamespace>
++    <AssemblyName>NotesSyncApp.Core</AssemblyName>
++  </PropertyGroup>
++
++  <ItemGroup>
++    <PackageReference Include="Markdig" Version="0.37.0" />
++    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.10" />
++  </ItemGroup>
++
++</Project>
+diff --git a/NotesSyncApp.Core/Sync/LocalFolderSyncBackend.cs b/NotesSyncApp.Core/Sync/LocalFolderSyncBackend.cs
+new file mode 100644
+index 0000000..64f7698
+--- /dev/null
++++ b/NotesSyncApp.Core/Sync/LocalFolderSyncBackend.cs
+@@ -0,0 +1,132 @@
++using System.IO;
++using System.Text.Json;
++
++namespace NotesSyncApp;
++
++/// <summary>
++/// Sync backend that mirrors notes into a plain folder: <c>&lt;root&gt;/Notes/{noteId}.json</c> and
++/// <c>&lt;root&gt;/Attachments/{attachmentId}_{fileName}</c>. Useful for syncing through a shared or
++/// cloud-synced folder (OneDrive, Dropbox, a USB stick, a network share) and as a test double
++/// that behaves like the real remote.
++/// </summary>
++public sealed class LocalFolderSyncBackend : ISyncBackend
++{
++    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
++
++    private readonly string _root;
++    private readonly ISyncLocalStore _store;
++    private readonly Action<string> _log;
++
++    public LocalFolderSyncBackend(string rootFolder, ISyncLocalStore store, Action<string>? log = null)
++    {
++        _root = rootFolder;
++        _store = store;
++        _log = log ?? (_ => { });
++    }
++
++    public string NotesFolder => Path.Combine(_root, "Notes");
++    public string AttachmentsFolder => Path.Combine(_root, "Attachments");
++
++    public Task EnsureReadyAsync(CancellationToken ct)
++    {
++        Directory.CreateDirectory(NotesFolder);
++        Directory.CreateDirectory(AttachmentsFolder);
++        return Task.CompletedTask;
++    }
++
++    public Task<IReadOnlyDictionary<string, RemoteNoteRef>> ListNoteFilesAsync(CancellationToken ct)
++    {
++        var map = new Dictionary<string, RemoteNoteRef>();
++        if (!Directory.Exists(NotesFolder))
++            return Task.FromResult<IReadOnlyDictionary<string, RemoteNoteRef>>(map);
++
++        foreach (var file in Directory.EnumerateFiles(NotesFolder, "*.json"))
++        {
++            ct.ThrowIfCancellationRequested();
++            var fileName = Path.GetFileName(file);
++            var noteId = Path.GetFileNameWithoutExtension(fileName);
++            string updated = "";
++
++            try
++            {
++                var dto = JsonSerializer.Deserialize<RemoteNoteDto>(File.ReadAllText(file));
++                if (dto != null)
++                {
++                    if (!string.IsNullOrEmpty(dto.Id)) noteId = dto.Id;
++                    updated = dto.UpdatedAtUtc ?? "";
++                }
++            }
++            catch (JsonException)
++            {
++                // Unreadable file: keep it listed so the per-note error isolation can report it.
++            }
++
++            map[noteId] = new RemoteNoteRef(fileName, updated);
++        }
++
++        return Task.FromResult<IReadOnlyDictionary<string, RemoteNoteRef>>(map);
++    }
++
++    public Task<RemoteNoteDto?> DownloadNoteAsync(string fileId, CancellationToken ct)
++    {
++        var path = Path.Combine(NotesFolder, Path.GetFileName(fileId));
++        if (!File.Exists(path))
++            return Task.FromResult<RemoteNoteDto?>(null);
++
++        var json = File.ReadAllText(path);
++        return Task.FromResult(JsonSerializer.Deserialize<RemoteNoteDto>(json));
++    }
++
++    public Task<string> UploadNoteAsync(NoteItem note, string? existingFileId, CancellationToken ct)
++    {
++        Directory.CreateDirectory(NotesFolder);
++        Directory.CreateDirectory(AttachmentsFolder);
++
++        if (!note.IsDeleted)
++        {
++            foreach (var att in note.Attachments)
++            {
++                if (!string.IsNullOrEmpty(att.DriveFileId) || !File.Exists(att.LocalPath))
++                    continue;
++
++                var remoteName = $"{att.Id}_{LocalStore.SanitizeFileName(att.FileName)}";
++                var remotePath = Path.Combine(AttachmentsFolder, remoteName);
++                File.Copy(att.LocalPath, remotePath, overwrite: true);
++
++                att.DriveFileId = remoteName;
++                _store.UpdateAttachmentDriveInfo(att.Id, att.DriveFileId, null);
++                _log($"Uploaded attachment: {att.FileName}");
++            }
++        }
++
++        var dto = RemoteDtoFactory.ToRemoteDto(note);
++        var fileName = string.IsNullOrEmpty(existingFileId) ? $"{note.Id}.json" : Path.GetFileName(existingFileId);
++        var destination = Path.Combine(NotesFolder, fileName);
++        var tempPath = destination + ".tmp";
++
++        File.WriteAllText(tempPath, JsonSerializer.Serialize(dto, JsonOptions));
++        File.Move(tempPath, destination, overwrite: true);
++
++        _log(note.IsDeleted ? $"Uploaded deletion: {note.DisplayTitle}" : $"Uploaded note: {note.DisplayTitle}");
++        return Task.FromResult(fileName);
++    }
++
++    public Task DownloadAttachmentAsync(string fileId, string destinationPath, CancellationToken ct)
++    {
++        var source = Path.Combine(AttachmentsFolder, Path.GetFileName(fileId));
++        if (!File.Exists(source))
++            throw new FileNotFoundException("Attachment not found in the sync folder.", source);
++
++        var tempPath = destinationPath + ".tmp";
++        File.Copy(source, tempPath, overwrite: true);
++        File.Move(tempPath, destinationPath, overwrite: true);
++        return Task.CompletedTask;
++    }
++
++    /// <summary>Folder contents can change at any time and cannot be queried cheaply, so always reconcile.</summary>
++    public Task<bool> HasRemoteChangesAsync(CancellationToken ct) => Task.FromResult(true);
++
++    public void ResetChangeCursor()
++    {
++    }
++}
+diff --git a/NotesSyncApp.Core/Sync/NoteMerger.cs b/NotesSyncApp.Core/Sync/NoteMerger.cs
+new file mode 100644
+index 0000000..25e893c
+--- /dev/null
++++ b/NotesSyncApp.Core/Sync/NoteMerger.cs
+@@ -0,0 +1,305 @@
++namespace NotesSyncApp;
++
++public sealed class MergedNote
++{
++    public string Title { get; set; } = "";
++    public string Content { get; set; } = "";
++    public string Tags { get; set; } = "";
++}
++
++/// <summary>
++/// Three-way merge of a note that changed both locally and remotely, using the snapshot taken at
++/// the last successful sync (<see cref="NoteItem.SyncBase"/>) as the common ancestor.
++/// Title is merged as a scalar, tags as a set, and the body line by line (diff3 style).
++/// Anything that cannot be merged cleanly returns false so the caller can fall back to conflict copies.
++/// </summary>
++public static class NoteMerger
++{
++    /// <summary>Upper bound for the LCS table (lines x lines); above this the merge bails out.</summary>
++    public const long MaxDiffCells = 2_000_000;
++
++    public static bool TryMerge(NoteItem local, RemoteNoteDto remote, out MergedNote merged, out string reason)
++    {
++        merged = new MergedNote();
++        reason = "";
++
++        var baseSnap = NoteBaseSnapshot.TryParse(local.SyncBase);
++        if (baseSnap == null)
++        {
++            reason = "no common base";
++            return false;
++        }
++
++        if (remote.IsDeleted)
++        {
++            reason = "remote was deleted";
++            return false;
++        }
++
++        // Links and attachments are not merged field by field: if either side changed them,
++        // fall back to the conflict-copy path so nothing is silently lost.
++        if (!LinksEqual(local.Links, remote.Links))
++        {
++            reason = "links changed on both sides";
++            return false;
++        }
++
++        if (!AttachmentsEqual(local.Attachments, remote.Attachments))
++        {
++            reason = "attachments changed on both sides";
++            return false;
++        }
++
++        var localTitle = local.Title ?? "";
++        var remoteTitle = remote.Title ?? "";
++        var baseTitle = baseSnap.Title ?? "";
++
++        string title;
++        if (localTitle == remoteTitle) title = localTitle;
++        else if (localTitle == baseTitle) title = remoteTitle;
++        else if (remoteTitle == baseTitle) title = localTitle;
++        else
++        {
++            reason = "title changed on both sides";
++            return false;
++        }
++
++        if (!TryMergeTags(baseSnap.Tags, local.Tags, remote.Tags, out var tags))
++        {
++            reason = "tags conflicting (added on one side, removed on the other)";
++            return false;
++        }
++
++        if (!TryMergeContent(baseSnap.Content ?? "", local.Content ?? "", remote.Content ?? "", out var content))
++        {
++            reason = "content changed in the same place on both sides";
++            return false;
++        }
++
++        merged = new MergedNote { Title = title, Content = content, Tags = tags };
++        return true;
++    }
++
++    private static bool LinksEqual(List<NoteLink> local, List<RemoteLinkDto>? remote)
++    {
++        var r = remote ?? new List<RemoteLinkDto>();
++        if (local.Count != r.Count) return false;
++
++        var l = local.OrderBy(x => x.Id, StringComparer.Ordinal).ToList();
++        var rr = r.OrderBy(x => x.Id, StringComparer.Ordinal).ToList();
++        for (int i = 0; i < l.Count; i++)
++        {
++            if (l[i].Id != rr[i].Id || (l[i].Title ?? "") != (rr[i].Title ?? "") || (l[i].Url ?? "") != (rr[i].Url ?? ""))
++                return false;
++        }
++        return true;
++    }
++
++    private static bool AttachmentsEqual(List<NoteAttachment> local, List<RemoteAttachmentDto>? remote)
++    {
++        var r = remote ?? new List<RemoteAttachmentDto>();
++        if (local.Count != r.Count) return false;
++
++        var l = local.OrderBy(x => x.Id, StringComparer.Ordinal).ToList();
++        var rr = r.OrderBy(x => x.Id, StringComparer.Ordinal).ToList();
++        for (int i = 0; i < l.Count; i++)
++        {
++            if (l[i].Id != rr[i].Id ||
++                (l[i].FileName ?? "") != (rr[i].FileName ?? "") ||
++                (l[i].DriveFileId ?? "") != (rr[i].DriveFileId ?? ""))
++                return false;
++        }
++        return true;
++    }
++
++    private static HashSet<string> ParseTags(string? raw) =>
++        new((raw ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
++            StringComparer.OrdinalIgnoreCase);
++
++    /// <summary>Set merge: keep everything in the base, add what either side added, drop what either side removed.</summary>
++    public static bool TryMergeTags(string? baseTags, string? localTags, string? remoteTags, out string merged)
++    {
++        var b = ParseTags(baseTags);
++        var l = ParseTags(localTags);
++        var r = ParseTags(remoteTags);
++
++        var removedLocal = b.Where(t => !l.Contains(t)).ToList();
++        var removedRemote = b.Where(t => !r.Contains(t)).ToList();
++        var addedLocal = l.Where(t => !b.Contains(t)).ToList();
++        var addedRemote = r.Where(t => !b.Contains(t)).ToList();
++
++        // Added on one side while removed on the other is ambiguous.
++        if (addedLocal.Any(removedRemote.Contains) || addedRemote.Any(removedLocal.Contains))
++        {
++            merged = "";
++            return false;
++        }
++
++        var result = new List<string>();
++        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++        void Add(string t)
++        {
++            if (seen.Add(t)) result.Add(t);
++        }
++
++        foreach (var t in b) Add(t);   // keeps the familiar order
++        foreach (var t in addedLocal) Add(t);
++        foreach (var t in addedRemote) Add(t);
++
++        var removed = new HashSet<string>(removedLocal, StringComparer.OrdinalIgnoreCase);
++        removed.UnionWith(removedRemote);
++        result.RemoveAll(removed.Contains);
++
++        merged = NoteItem.NormalizeTags(string.Join(",", result));
++        return true;
++    }
++
++    private readonly record struct Hunk(int Start, int End, string[] Replacement, int Side);
++
++    /// <summary>Line-based three-way merge. Returns false when both sides changed the same lines differently.</summary>
++    public static bool TryMergeContent(string baseContent, string localContent, string remoteContent, out string merged)
++    {
++        if (localContent == remoteContent)
++        {
++            merged = localContent;
++            return true;
++        }
++        if (localContent == baseContent)
++        {
++            merged = remoteContent;
++            return true;
++        }
++        if (remoteContent == baseContent)
++        {
++            merged = localContent;
++            return true;
++        }
++
++        var newline = baseContent.Contains("\r\n") ? "\r\n" : "\n";
++        var baseLines = SplitLines(Normalize(baseContent));
++        var localLines = SplitLines(Normalize(localContent));
++        var remoteLines = SplitLines(Normalize(remoteContent));
++
++        var localDiff = Diff(baseLines, localLines);
++        var remoteDiff = Diff(baseLines, remoteLines);
++        if (localDiff == null || remoteDiff == null)
++        {
++            merged = "";
++            return false;
++        }
++
++        var hunks = new List<Hunk>();
++        foreach (var h in localDiff) hunks.Add(new Hunk(h.Start, h.End, h.Replacement, Side: 0));
++        foreach (var h in remoteDiff) hunks.Add(new Hunk(h.Start, h.End, h.Replacement, Side: 1));
++        hunks.Sort((a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : a.End.CompareTo(b.End));
++
++        var output = new List<string>();
++        int cursor = 0;
++        int i = 0;
++        while (i < hunks.Count)
++        {
++            var group = new List<Hunk> { hunks[i] };
++            int groupStart = hunks[i].Start;
++            int groupEnd = hunks[i].End;
++            i++;
++            while (i < hunks.Count && Overlaps(hunks[i].Start, hunks[i].End, groupStart, groupEnd))
++            {
++                group.Add(hunks[i]);
++                groupStart = Math.Min(groupStart, hunks[i].Start);
++                groupEnd = Math.Max(groupEnd, hunks[i].End);
++                i++;
++            }
++
++            for (int k = cursor; k < groupStart && k < baseLines.Length; k++)
++                output.Add(baseLines[k]);
++
++            var localHunks = group.Where(h => h.Side == 0).ToList();
++            var remoteHunks = group.Where(h => h.Side == 1).ToList();
++
++            if (localHunks.Count == 0)
++            {
++                foreach (var h in remoteHunks) output.AddRange(h.Replacement);
++            }
++            else if (remoteHunks.Count == 0)
++            {
++                foreach (var h in localHunks) output.AddRange(h.Replacement);
++            }
++            else
++            {
++                // Both sides touched this region: only acceptable if they made the exact same edit.
++                bool sameEdit = localHunks.Count == 1 && remoteHunks.Count == 1 &&
++                                localHunks[0].Start == remoteHunks[0].Start &&
++                                localHunks[0].End == remoteHunks[0].End &&
++                                localHunks[0].Replacement.SequenceEqual(remoteHunks[0].Replacement);
++                if (!sameEdit)
++                {
++                    merged = "";
++                    return false;
++                }
++                output.AddRange(localHunks[0].Replacement);
++            }
++
++            cursor = Math.Max(cursor, groupEnd);
++        }
++
++        for (int k = cursor; k < baseLines.Length; k++)
++            output.Add(baseLines[k]);
++
++        merged = string.Join("\n", output);
++        if (newline == "\r\n") merged = merged.Replace("\n", "\r\n");
++        return true;
++    }
++
++    /// <summary>Half-open ranges overlap; two zero-length insertions at the same point also collide.</summary>
++    private static bool Overlaps(int start, int end, int groupStart, int groupEnd)
++    {
++        if (start < groupEnd && groupStart < end) return true;
++        if (start == end && groupStart == groupEnd && start == groupStart) return true;
++        return false;
++    }
++
++    private static string Normalize(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n');
++
++    private static string[] SplitLines(string text) => text.Split('\n');
++
++    private static List<Hunk>? Diff(string[] a, string[] b)
++    {
++        int n = a.Length, m = b.Length;
++        if ((long)(n + 1) * (m + 1) > MaxDiffCells) return null;
++
++        var dp = new int[n + 1, m + 1];
++        for (int i = n - 1; i >= 0; i--)
++        {
++            for (int j = m - 1; j >= 0; j--)
++            {
++                dp[i, j] = a[i] == b[j] ? dp[i + 1, j + 1] + 1 : Math.Max(dp[i + 1, j], dp[i, j + 1]);
++            }
++        }
++
++        var hunks = new List<Hunk>();
++        int x = 0, y = 0;
++        while (x < n || y < m)
++        {
++            if (x < n && y < m && a[x] == b[y])
++            {
++                x++;
++                y++;
++                continue;
++            }
++
++            int startX = x, startY = y;
++            while (x < n || y < m)
++            {
++                if (x < n && y < m && a[x] == b[y]) break;
++                if (y >= m || (x < n && dp[x + 1, y] >= dp[x, y + 1])) x++;
++                else y++;
++            }
++
++            var replacement = new string[y - startY];
++            Array.Copy(b, startY, replacement, 0, y - startY);
++            hunks.Add(new Hunk(startX, x, replacement, Side: 0));
++        }
++
++        return hunks;
++    }
++}
+diff --git a/NotesSyncApp.Core/Sync/SyncEngine.cs b/NotesSyncApp.Core/Sync/SyncEngine.cs
+new file mode 100644
+index 0000000..5252e92
+--- /dev/null
++++ b/NotesSyncApp.Core/Sync/SyncEngine.cs
+@@ -0,0 +1,282 @@
++using System.IO;
++
++namespace NotesSyncApp;
++
++/// <summary>
++/// Backend-agnostic reconciliation between the local store and a remote:
++/// pushes local-only changes, pulls remote-only changes, three-way merges notes changed on both
++/// sides (falling back to conflict copies), and isolates failures per note so one bad file never
++/// blocks the rest of the run.
++/// </summary>
++public sealed class SyncEngine
++{
++    private readonly ISyncLocalStore _store;
++    private readonly ISyncBackend _backend;
++    private readonly Action<string> _log;
++
++    public SyncEngine(ISyncLocalStore store, ISyncBackend backend, Action<string>? log = null)
++    {
++        _store = store;
++        _backend = backend;
++        _log = log ?? (_ => { });
++    }
++
++    public async Task<SyncOutcome> RunAsync(bool isPeriodicPoll, CancellationToken ct)
++    {
++        ct.ThrowIfCancellationRequested();
++        var outcome = new SyncOutcome();
++
++        await _backend.EnsureReadyAsync(ct);
++
++        if (isPeriodicPoll && !_store.HasPendingLocalChanges())
++        {
++            // Cheap check first: one changes.list call instead of listing every note file.
++            if (!await _backend.HasRemoteChangesAsync(ct))
++            {
++                outcome.SkippedAsUpToDate = true;
++                return outcome;
++            }
++        }
++
++        var remoteFiles = await _backend.ListNoteFilesAsync(ct);
++        var localNotes = _store.GetAllNotesForSync().ToDictionary(n => n.Id, n => n);
++
++        foreach (var local in localNotes.Values)
++        {
++            ct.ThrowIfCancellationRequested();
++            try
++            {
++                if (remoteFiles.TryGetValue(local.Id, out var remoteRef))
++                    await SyncExistingAsync(local, remoteRef, outcome, ct);
++                else if (!local.IsDeleted)
++                    await PushAsync(local, existingFileId: null, outcome, ct);
++                // Local tombstone with no remote file: nothing left to tell the remote.
++            }
++            catch (OperationCanceledException)
++            {
++                throw;
++            }
++            catch (Exception ex)
++            {
++                outcome.FailedNotes++;
++                outcome.Errors.Add($"{local.DisplayTitle}: {ex.Message}");
++                _log($"Sync failed for '{local.DisplayTitle}': {ex.Message}");
++            }
++        }
++
++        foreach (var kvp in remoteFiles)
++        {
++            if (localNotes.ContainsKey(kvp.Key)) continue;
++
++            ct.ThrowIfCancellationRequested();
++            try
++            {
++                var dto = await _backend.DownloadNoteAsync(kvp.Value.FileId, ct);
++                if (dto == null || string.IsNullOrEmpty(dto.Id)) continue;
++
++                if (await ApplyRemoteNoteAsync(dto, kvp.Value.FileId, expectedLocalUpdatedUtc: null, ct))
++                    outcome.PulledChanges = true;
++            }
++            catch (OperationCanceledException)
++            {
++                throw;
++            }
++            catch (Exception ex)
++            {
++                outcome.FailedNotes++;
++                outcome.Errors.Add($"{kvp.Key}: {ex.Message}");
++                _log($"Sync failed for '{kvp.Key}': {ex.Message}");
++            }
++        }
++
++        return outcome;
++    }
++
++    private async Task SyncExistingAsync(NoteItem local, RemoteNoteRef remote, SyncOutcome outcome, CancellationToken ct)
++    {
++        bool remoteChanged = string.IsNullOrEmpty(local.LastSyncedUtc) || remote.UpdatedAtUtc != local.LastSyncedUtc;
++        if (!local.IsDirty && !remoteChanged) return;
++
++        if (local.IsDirty && !remoteChanged)
++        {
++            await PushAsync(local, remote.FileId, outcome, ct);
++            return;
++        }
++
++        if (!local.IsDirty && remoteChanged)
++        {
++            var dto = await _backend.DownloadNoteAsync(remote.FileId, ct);
++            if (dto == null || string.IsNullOrEmpty(dto.Id)) return;
++
++            if (await ApplyRemoteNoteAsync(dto, remote.FileId, local.UpdatedAtUtc, ct))
++                outcome.PulledChanges = true;
++            return;
++        }
++
++        // Both sides changed: try a real three-way merge first.
++        var remoteDto = await _backend.DownloadNoteAsync(remote.FileId, ct);
++        if (remoteDto == null || string.IsNullOrEmpty(remoteDto.Id)) return;
++
++        string reason = "";
++        if (!remoteDto.IsDeleted && NoteMerger.TryMerge(local, remoteDto, out var merged, out reason))
++        {
++            local.Title = merged.Title;
++            local.Content = merged.Content;
++            local.Tags = merged.Tags;
++            local.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
++            local.LastSyncedUtc = remoteDto.UpdatedAtUtc;
++            local.IsDirty = true;
++            local.IsDeleted = false;
++            _store.SaveNoteFromSync(local);
++            _log($"Merged changes: {local.DisplayTitle}");
++
++            await PushAsync(local, remote.FileId, outcome, ct);
++            outcome.MergedNotes++;
++            outcome.PulledChanges = true;
++            return;
++        }
++
++        _log(reason.Length > 0
++            ? $"Conflict ({reason}): {local.DisplayTitle}"
++            : $"Conflict: {local.DisplayTitle}");
++
++        // Fallback: keep the local version as a conflict copy and take the remote version.
++        if (!local.IsDeleted)
++        {
++            var conflictCopy = CreateConflictCopy(local);
++            _store.SaveNoteFromSync(conflictCopy);
++            await PushAsync(conflictCopy, existingFileId: null, outcome, ct);
++        }
++
++        if (await ApplyRemoteNoteAsync(remoteDto, remote.FileId, local.UpdatedAtUtc, ct))
++            outcome.PulledChanges = true;
++    }
++
++    private async Task PushAsync(NoteItem note, string? existingFileId, SyncOutcome outcome, CancellationToken ct)
++    {
++        var fileId = await _backend.UploadNoteAsync(note, existingFileId, ct);
++        var baseSnapshot = NoteBaseSnapshot.Serialize(note);
++        _store.MarkNoteSynced(note.Id, note.UpdatedAtUtc, fileId, baseSnapshot);
++
++        note.DriveFileId = fileId;
++        note.IsDirty = false;
++        note.LastSyncedUtc = note.UpdatedAtUtc;
++        note.SyncBase = baseSnapshot;
++        outcome.PushedChanges = true;
++    }
++
++    private async Task<bool> ApplyRemoteNoteAsync(
++        RemoteNoteDto dto,
++        string remoteFileId,
++        string? expectedLocalUpdatedUtc,
++        CancellationToken ct)
++    {
++        // The local note may have been edited (auto-save) while this sync was in flight.
++        if (expectedLocalUpdatedUtc != null && _store.GetNoteById(dto.Id)?.UpdatedAtUtc != expectedLocalUpdatedUtc)
++            return false;
++
++        var attachments = new List<NoteAttachment>();
++        if (!dto.IsDeleted)
++        {
++            foreach (var rAtt in dto.Attachments ?? new List<RemoteAttachmentDto>())
++            {
++                var safeName = LocalStore.SanitizeFileName(rAtt.FileName);
++                var localPath = Path.Combine(_store.AttachmentsPath, $"{rAtt.Id}_{safeName}");
++
++                if (!File.Exists(localPath) && !string.IsNullOrEmpty(rAtt.DriveFileId))
++                {
++                    try
++                    {
++                        await _backend.DownloadAttachmentAsync(rAtt.DriveFileId, localPath, ct);
++                        _log($"Downloaded attachment: {safeName}");
++                    }
++                    catch (OperationCanceledException)
++                    {
++                        throw;
++                    }
++                    catch (Exception ex)
++                    {
++                        _log($"Attachment download failed ({safeName}): {ex.Message}");
++                    }
++                }
++
++                attachments.Add(new NoteAttachment
++                {
++                    Id = rAtt.Id,
++                    NoteId = dto.Id,
++                    FileName = safeName,
++                    LocalPath = localPath,
++                    DriveFileId = rAtt.DriveFileId,
++                    WebViewLink = rAtt.WebViewLink
++                });
++            }
++        }
++
++        var synced = new NoteItem
++        {
++            Id = dto.Id,
++            Title = dto.Title,
++            Content = dto.Content,
++            Tags = dto.Tags ?? "",
++            ConflictOf = dto.ConflictOf,
++            UpdatedAtUtc = dto.UpdatedAtUtc,
++            LastSyncedUtc = dto.UpdatedAtUtc,
++            IsDirty = false,
++            IsDeleted = dto.IsDeleted,
++            DriveFileId = remoteFileId,
++            SyncBase = dto.IsDeleted ? null : NoteBaseSnapshot.Serialize(new NoteItem
++            {
++                Title = dto.Title,
++                Content = dto.Content,
++                Tags = dto.Tags ?? ""
++            }),
++            Links = (dto.Links ?? new List<RemoteLinkDto>()).Select(l => new NoteLink
++            {
++                Id = l.Id,
++                NoteId = dto.Id,
++                Title = l.Title,
++                Url = l.Url
++            }).ToList(),
++            Attachments = attachments
++        };
++
++        _store.SaveNoteFromSync(synced);
++        _log(dto.IsDeleted ? $"Downloaded deletion: {dto.Title}" : $"Downloaded note: {dto.Title}");
++        return !dto.IsDeleted;
++    }
++
++    private static NoteItem CreateConflictCopy(NoteItem original)
++    {
++        var newNoteId = Guid.NewGuid().ToString();
++
++        return new NoteItem
++        {
++            Id = newNoteId,
++            Title = $"{original.DisplayTitle} (Conflict copy - {Environment.MachineName})",
++            Content = original.Content,
++            Tags = original.Tags,
++            UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
++            LastSyncedUtc = null,
++            IsDirty = true,
++            IsDeleted = false,
++            ConflictOf = original.Id,
++            SyncBase = null,
++            Links = original.Links.Select(l => new NoteLink
++            {
++                Id = Guid.NewGuid().ToString(),
++                NoteId = newNoteId,
++                Title = l.Title,
++                Url = l.Url
++            }).ToList(),
++            Attachments = original.Attachments.Select(a => new NoteAttachment
++            {
++                Id = Guid.NewGuid().ToString(),
++                NoteId = newNoteId,
++                FileName = a.FileName,
++                LocalPath = a.LocalPath,
++                DriveFileId = a.DriveFileId,
++                WebViewLink = a.WebViewLink
++            }).ToList()
++        };
++    }
++}
+diff --git a/NotesSyncApp.Core/Sync/SyncModels.cs b/NotesSyncApp.Core/Sync/SyncModels.cs
+new file mode 100644
+index 0000000..c623a6a
+--- /dev/null
++++ b/NotesSyncApp.Core/Sync/SyncModels.cs
+@@ -0,0 +1,123 @@
++namespace NotesSyncApp;
++
++/// <summary>A note file as seen on the remote side (Drive file id or local file name + its version stamp).</summary>
++public sealed record RemoteNoteRef(string FileId, string UpdatedAtUtc);
++
++/// <summary>Why a sync run failed, so the UI can react appropriately.</summary>
++public enum SyncFailureKind
++{
++    None,
++    /// <summary>Network unreachable, timeout or server error - keep retrying.</summary>
++    Offline,
++    /// <summary>Sign-in expired or access revoked - the user must connect again.</summary>
++    Auth,
++    /// <summary>Rate limit / quota exceeded - retry later with a slower pace.</summary>
++    Quota,
++    Unknown
++}
++
++/// <summary>Maps HTTP / network failures to a <see cref="SyncFailureKind"/> using stable, testable rules.</summary>
++public static class SyncFailureClassifier
++{
++    public static SyncFailureKind Classify(int? httpStatus, string? errorText, Exception? exception = null)
++    {
++        if (httpStatus is int code)
++        {
++            if (code == 401) return SyncFailureKind.Auth;
++            if (code == 403)
++            {
++                // Drive reports rate limiting and quota exhaustion as 403 with a specific reason.
++                var text = errorText ?? "";
++                bool quota = text.Contains("rateLimit", StringComparison.OrdinalIgnoreCase)
++                    || text.Contains("quota", StringComparison.OrdinalIgnoreCase)
++                    || text.Contains("dailyLimit", StringComparison.OrdinalIgnoreCase)
++                    || text.Contains("userRateLimit", StringComparison.OrdinalIgnoreCase);
++                return quota ? SyncFailureKind.Quota : SyncFailureKind.Auth;
++            }
++            if (code == 429) return SyncFailureKind.Quota;
++            if (code >= 500) return SyncFailureKind.Offline;
++        }
++
++        for (var e = exception; e != null; e = e.InnerException)
++        {
++            if (e is System.Net.Http.HttpRequestException or System.Net.Sockets.SocketException or System.Net.WebException or TaskCanceledException)
++                return SyncFailureKind.Offline;
++        }
++
++        return SyncFailureKind.Unknown;
++    }
++}
++
++/// <summary>What the sync engine needs from local storage (implemented by <see cref="LocalStore"/>).</summary>
++public interface ISyncLocalStore
++{
++    string AttachmentsPath { get; }
++    List<NoteItem> GetAllNotesForSync();
++    NoteItem? GetNoteById(string id);
++    void SaveNoteFromSync(NoteItem note);
++    void MarkNoteSynced(string noteId, string uploadedUpdatedAtUtc, string driveFileId, string? syncBase);
++    bool HasPendingLocalChanges();
++    void UpdateAttachmentDriveInfo(string attachmentId, string driveFileId, string? webViewLink);
++}
++
++/// <summary>What the sync engine needs from a remote (Google Drive, a shared folder, a fake in tests...).</summary>
++public interface ISyncBackend
++{
++    Task EnsureReadyAsync(CancellationToken ct);
++
++    /// <summary>All note files on the remote, keyed by note id.</summary>
++    Task<IReadOnlyDictionary<string, RemoteNoteRef>> ListNoteFilesAsync(CancellationToken ct);
++
++    Task<RemoteNoteDto?> DownloadNoteAsync(string fileId, CancellationToken ct);
++
++    /// <summary>Uploads the note (and any not-yet-uploaded attachments) and returns the remote file id.</summary>
++    Task<string> UploadNoteAsync(NoteItem note, string? existingFileId, CancellationToken ct);
++
++    Task DownloadAttachmentAsync(string fileId, string destinationPath, CancellationToken ct);
++
++    /// <summary>Cheap check used by background polls; true = a full reconcile is needed.</summary>
++    Task<bool> HasRemoteChangesAsync(CancellationToken ct);
++
++    /// <summary>Forgets any change-feed cursor so the next poll reconciles from scratch.</summary>
++    void ResetChangeCursor();
++}
++
++/// <summary>Result of one engine run (backend-agnostic).</summary>
++public sealed class SyncOutcome
++{
++    public bool SkippedAsUpToDate { get; set; }
++    public bool PulledChanges { get; set; }
++    public bool PushedChanges { get; set; }
++    public int MergedNotes { get; set; }
++    public int FailedNotes { get; set; }
++    public List<string> Errors { get; } = new();
++
++    public bool AnyChanges => PulledChanges || PushedChanges || MergedNotes > 0;
++}
++
++public static class RemoteDtoFactory
++{
++    /// <summary>The wire format of a note. Deleted notes carry no content/links/attachments.</summary>
++    public static RemoteNoteDto ToRemoteDto(NoteItem note) => new()
++    {
++        Id = note.Id,
++        Title = note.Title,
++        Content = note.IsDeleted ? "" : note.Content,
++        UpdatedAtUtc = note.UpdatedAtUtc,
++        IsDeleted = note.IsDeleted,
++        Tags = note.IsDeleted ? "" : note.Tags,
++        ConflictOf = note.IsDeleted ? null : note.ConflictOf,
++        Links = note.IsDeleted
++            ? new List<RemoteLinkDto>()
++            : note.Links.Select(l => new RemoteLinkDto { Id = l.Id, Title = l.Title, Url = l.Url }).ToList(),
++        Attachments = note.IsDeleted
++            ? new List<RemoteAttachmentDto>()
++            : note.Attachments.Select(a => new RemoteAttachmentDto
++            {
++                Id = a.Id,
++                FileName = a.FileName,
++                DriveFileId = a.DriveFileId,
++                WebViewLink = a.WebViewLink
++            }).ToList()
++    };
++}
+diff --git a/NotesSyncApp.Tests/FailureClassifierTests.cs b/NotesSyncApp.Tests/FailureClassifierTests.cs
+new file mode 100644
+index 0000000..f04b7c9
+--- /dev/null
++++ b/NotesSyncApp.Tests/FailureClassifierTests.cs
+@@ -0,0 +1,59 @@
++using System.Net.Sockets;
++using NotesSyncApp;
++
++namespace NotesSyncApp.Tests;
++
++public class FailureClassifierTests
++{
++    [Fact]
++    public void Unauthorized_IsAuth()
++    {
++        Assert.Equal(SyncFailureKind.Auth, SyncFailureClassifier.Classify(401, "Unauthorized"));
++    }
++
++    [Theory]
++    [InlineData("userRateLimitExceeded: User rate limit exceeded")]
++    [InlineData("quotaExceeded: The request exceeds the daily quota")]
++    [InlineData("dailyLimitExceeded")]
++    public void ForbiddenRateLimit_IsQuota(string message)
++    {
++        Assert.Equal(SyncFailureKind.Quota, SyncFailureClassifier.Classify(403, message));
++    }
++
++    [Fact]
++    public void ForbiddenOther_IsAuth()
++    {
++        Assert.Equal(SyncFailureKind.Auth, SyncFailureClassifier.Classify(403, "insufficientPermissions for this file"));
++    }
++
++    [Fact]
++    public void TooManyRequests_IsQuota()
++    {
++        Assert.Equal(SyncFailureKind.Quota, SyncFailureClassifier.Classify(429, "Too Many Requests"));
++    }
++
++    [Theory]
++    [InlineData(500)]
++    [InlineData(503)]
++    public void ServerError_IsOffline(int status)
++    {
++        Assert.Equal(SyncFailureKind.Offline, SyncFailureClassifier.Classify(status, "server error"));
++    }
++
++    [Fact]
++    public void NetworkExceptions_AreOffline()
++    {
++        Assert.Equal(SyncFailureKind.Offline, SyncFailureClassifier.Classify(null, "", new HttpRequestException("no route")));
++        Assert.Equal(SyncFailureKind.Offline, SyncFailureClassifier.Classify(null, "", new SocketException(11001)));
++        Assert.Equal(SyncFailureKind.Offline, SyncFailureClassifier.Classify(null, "", new TaskCanceledException("timed out")));
++        // Wrapped deeper in the chain.
++        Assert.Equal(SyncFailureKind.Offline, SyncFailureClassifier.Classify(null, "", new IOException("outer", new HttpRequestException("inner"))));
++    }
++
++    [Fact]
++    public void UnknownError_IsUnknown()
++    {
++        Assert.Equal(SyncFailureKind.Unknown, SyncFailureClassifier.Classify(null, "", new InvalidOperationException("boom")));
++        Assert.Equal(SyncFailureKind.Unknown, SyncFailureClassifier.Classify(400, "bad request"));
++    }
++}
+diff --git a/NotesSyncApp.Tests/LocalStoreTests.cs b/NotesSyncApp.Tests/LocalStoreTests.cs
+new file mode 100644
+index 0000000..98d7dde
+--- /dev/null
++++ b/NotesSyncApp.Tests/LocalStoreTests.cs
+@@ -0,0 +1,228 @@
++using NotesSyncApp;
++
++namespace NotesSyncApp.Tests;
++
++public class LocalStoreTests
++{
++    [Fact]
++    public void SaveAndLoad_RoundTripsNoteWithLinksAndAttachments()
++    {
++        using var tmp = new TempStore();
++        var note = new NoteItem { Id = "n1", Title = "My note", Content = "body", Tags = "a, b" };
++        note.Links.Add(new NoteLink { Id = "l1", NoteId = "n1", Title = "Example", Url = "https://example.com" });
++        note.Attachments.Add(new NoteAttachment { Id = "a1", NoteId = "n1", FileName = "f.txt", LocalPath = "C:\\tmp\\f.txt" });
++        tmp.Store.SaveNoteFromUi(note);
++
++        var loaded = tmp.Store.GetNoteById("n1")!;
++        Assert.Equal("My note", loaded.Title);
++        Assert.Equal("body", loaded.Content);
++        Assert.Equal("a, b", loaded.Tags);
++        Assert.True(loaded.IsDirty);
++        Assert.Single(loaded.Links);
++        Assert.Equal("https://example.com", loaded.Links[0].Url);
++        Assert.Single(loaded.Attachments);
++        Assert.Equal("f.txt", loaded.Attachments[0].FileName);
++    }
++
++    [Fact]
++    public void ReopeningStore_KeepsData()
++    {
++        using var tmp = new TempStore();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "Persisted", Content = "x" });
++
++        var reopened = new LocalStore(tmp.Dir);
++        Assert.Equal("Persisted", reopened.GetNoteById("n1")!.Title);
++    }
++
++    [Fact]
++    public void SaveNoteFromUi_StaleCopy_CreatesConflictCopy()
++    {
++        using var tmp = new TempStore();
++        var note = new NoteItem { Id = "n1", Title = "Original", Content = "v1" };
++        tmp.Store.SaveNoteFromUi(note);
++        var stale = tmp.Store.GetNoteById("n1")!;
++
++        // Another save happened in between (newer UpdatedAtUtc in the database).
++        var latest = tmp.Store.GetNoteById("n1")!;
++        latest.Content = "v2";
++        tmp.Store.SaveNoteFromUi(latest);
++
++        stale.Content = "v1-local-edit";
++        tmp.Store.SaveNoteFromUi(stale);
++
++        Assert.NotEqual("n1", stale.Id);
++        Assert.Equal("n1", stale.ConflictOf);
++        Assert.Contains("Conflict copy", stale.Title);
++        Assert.Null(stale.SyncBase);
++
++        var copies = tmp.Store.GetConflictCopies();
++        Assert.Single(copies);
++        Assert.Equal("v1-local-edit", copies[0].Content);
++        Assert.Equal("v2", tmp.Store.GetNoteById("n1")!.Content);
++    }
++
++    [Fact]
++    public void ResolveConflict_KeepOriginal_DeletesCopy()
++    {
++        var (store, originalId, copyId) = CreateConflict();
++        store.ResolveConflict(copyId, ConflictChoice.KeepOriginal);
++
++        Assert.Empty(store.GetConflictCopies());
++        Assert.True(store.GetNoteById(copyId)!.IsDeleted);
++        Assert.Equal("v2", store.GetNoteById(originalId)!.Content);
++    }
++
++    [Fact]
++    public void ResolveConflict_KeepConflictCopy_CopiesContentToOriginal()
++    {
++        var (store, originalId, copyId) = CreateConflict();
++        store.ResolveConflict(copyId, ConflictChoice.KeepConflictCopy);
++
++        Assert.Empty(store.GetConflictCopies());
++        var original = store.GetNoteById(originalId)!;
++        Assert.Equal("v1-local-edit", original.Content);
++        Assert.Equal("Original", original.Title);
++        Assert.True(store.GetNoteById(copyId)!.IsDeleted);
++    }
++
++    [Fact]
++    public void ResolveConflict_KeepBoth_ClearsConflictMarker()
++    {
++        var (store, originalId, copyId) = CreateConflict();
++        store.ResolveConflict(copyId, ConflictChoice.KeepBoth);
++
++        Assert.Empty(store.GetConflictCopies());
++        var copy = store.GetNoteById(copyId)!;
++        Assert.Null(copy.ConflictOf);
++        Assert.False(copy.IsDeleted);
++        Assert.Equal("v2", store.GetNoteById(originalId)!.Content);
++    }
++
++    private static (LocalStore Store, string OriginalId, string CopyId) CreateConflict()
++    {
++        var tmp = new TempStore();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "Original", Content = "v1" });
++        var stale = tmp.Store.GetNoteById("n1")!;
++        var latest = tmp.Store.GetNoteById("n1")!;
++        latest.Content = "v2";
++        tmp.Store.SaveNoteFromUi(latest);
++
++        stale.Content = "v1-local-edit";
++        tmp.Store.SaveNoteFromUi(stale);
++        return (tmp.Store, "n1", stale.Id);
++    }
++
++    [Fact]
++    public void MarkNoteSynced_ClearsDirtyAndStoresBase()
++    {
++        using var tmp = new TempStore();
++        var note = new NoteItem { Id = "n1", Title = "T", Content = "c" };
++        tmp.Store.SaveNoteFromUi(note);
++        Assert.True(tmp.Store.GetNoteById("n1")!.IsDirty);
++        Assert.True(tmp.Store.HasPendingLocalChanges());
++
++        var saved = tmp.Store.GetNoteById("n1")!;
++        var baseJson = NoteBaseSnapshot.Serialize(saved);
++        tmp.Store.MarkNoteSynced("n1", saved.UpdatedAtUtc, "file-1", baseJson);
++
++        var synced = tmp.Store.GetNoteById("n1")!;
++        Assert.False(synced.IsDirty);
++        Assert.Equal(saved.UpdatedAtUtc, synced.LastSyncedUtc);
++        Assert.Equal("file-1", synced.DriveFileId);
++        Assert.Equal(baseJson, synced.SyncBase);
++        Assert.False(tmp.Store.HasPendingLocalChanges());
++    }
++
++    [Fact]
++    public void MarkNoteSynced_AfterFurtherEdit_StaysDirty()
++    {
++        using var tmp = new TempStore();
++        var note = new NoteItem { Id = "n1", Title = "T", Content = "c" };
++        tmp.Store.SaveNoteFromUi(note);
++        var uploadedAt = tmp.Store.GetNoteById("n1")!.UpdatedAtUtc;
++
++        var edited = tmp.Store.GetNoteById("n1")!;
++        edited.Content = "changed while uploading";
++        tmp.Store.SaveNoteFromUi(edited);
++
++        tmp.Store.MarkNoteSynced("n1", uploadedAt, "file-1", null);
++
++        var after = tmp.Store.GetNoteById("n1")!;
++        Assert.True(after.IsDirty);
++        Assert.Equal(uploadedAt, after.LastSyncedUtc);
++        Assert.Equal("changed while uploading", after.Content);
++    }
++
++    [Theory]
++    [InlineData("normal.txt", "normal.txt")]
++    [InlineData("..\\..\\evil.txt", "evil.txt")]
++    [InlineData("../../etc/passwd", "passwd")]
++    [InlineData("..", "attachment.bin")]
++    [InlineData("", "attachment.bin")]
++    [InlineData("   ", "attachment.bin")]
++    public void SanitizeFileName_StripsPathsAndTraversal(string input, string expected)
++    {
++        Assert.Equal(expected, LocalStore.SanitizeFileName(input));
++    }
++
++    [Fact]
++    public void SanitizeFileName_NeverReturnsSeparators()
++    {
++        var result = LocalStore.SanitizeFileName("a/b\\c:d*e?f.txt");
++        Assert.DoesNotContain('/' , result);
++        Assert.DoesNotContain('\\', result);
++    }
++
++    [Fact]
++    public void FullTextSearch_FindsByTitleContentAndTags()
++    {
++        using var tmp = new TempStore();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "Banana bread", Content = "uses ripe bananas", Tags = "recipe, dessert" });
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n2", Title = "Shopping list", Content = "milk, chocolate, bread", Tags = "todo" });
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n3", Title = "Deep thought", Content = "notes about bananas and the universe", Tags = "" });
++
++        Assert.Equal(new[] { "n2" }, Ids(tmp.Store.GetVisibleNotes("chocolate")));
++        Assert.Equal(new[] { "n1" }, Ids(tmp.Store.GetVisibleNotes("dessert")));
++        Assert.Equal(new[] { "n1", "n3" }.OrderBy(x => x), Ids(tmp.Store.GetVisibleNotes("banana")).OrderBy(x => x));
++        Assert.Equal(new[] { "n1" }, Ids(tmp.Store.GetVisibleNotes("banana bread")));
++        Assert.Equal(3, tmp.Store.GetVisibleNotes().Count);
++        Assert.Equal(3, tmp.Store.GetVisibleNotes("   ").Count);
++    }
++
++    [Fact]
++    public void FullTextSearch_TracksUpdatesAndDeletes()
++    {
++        using var tmp = new TempStore();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "Banana bread", Content = "ripe bananas", Tags = "dessert" });
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n2", Title = "Chocolate cake", Content = "cocoa", Tags = "dessert" });
++
++        var n1 = tmp.Store.GetNoteById("n1")!;
++        n1.Title = "Berry tart";
++        n1.Content = "strawberries";
++        n1.Tags = "fruit";
++        tmp.Store.SaveNoteFromUi(n1);
++
++        Assert.Empty(tmp.Store.GetVisibleNotes("banana"));
++        Assert.Equal(new[] { "n1" }, Ids(tmp.Store.GetVisibleNotes("strawberries")));
++
++        tmp.Store.SoftDeleteNote("n2");
++        Assert.Empty(tmp.Store.GetVisibleNotes("chocolate"));
++        Assert.Equal(new[] { "n1" }, Ids(tmp.Store.GetVisibleNotes("fruit")));
++    }
++
++    [Fact]
++    public void FullTextSearch_QuotesAndSpecialCharacters_DoNotThrow()
++    {
++        using var tmp = new TempStore();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "He said \"hi\"", Content = "100% sure: C++ & C# (notes)", Tags = "misc" });
++
++        tmp.Store.GetVisibleNotes("\"hi\"");
++        tmp.Store.GetVisibleNotes("C++");
++        tmp.Store.GetVisibleNotes("100%");
++        tmp.Store.GetVisibleNotes("NOT");
++        tmp.Store.GetVisibleNotes("*");
++        Assert.Equal(new[] { "n1" }, Ids(tmp.Store.GetVisibleNotes("hi")));
++    }
++
++    private static string[] Ids(List<NoteItem> notes) => notes.Select(n => n.Id).ToArray();
++}
+diff --git a/NotesSyncApp.Tests/MarkdownRendererTests.cs b/NotesSyncApp.Tests/MarkdownRendererTests.cs
+new file mode 100644
+index 0000000..05aed64
+--- /dev/null
++++ b/NotesSyncApp.Tests/MarkdownRendererTests.cs
+@@ -0,0 +1,46 @@
++using NotesSyncApp;
++
++namespace NotesSyncApp.Tests;
++
++public class MarkdownRendererTests
++{
++    [Fact]
++    public void RendersBasicMarkdown()
++    {
++        var html = MarkdownRenderer.ToHtmlDocument("# Title\n\nSome **bold** text", dark: false);
++        Assert.Contains("<!DOCTYPE html>", html);
++        Assert.Contains("<h1", html);
++        Assert.Contains("<strong>bold</strong>", html);
++    }
++
++    [Fact]
++    public void RawHtmlScript_IsNotEmitted()
++    {
++        var html = MarkdownRenderer.ToHtmlDocument("<script>alert('xss')</script>", dark: false);
++        Assert.DoesNotContain("<script", html, StringComparison.OrdinalIgnoreCase);
++    }
++
++    [Theory]
++    [InlineData("[click](javascript:alert(1))")]
++    [InlineData("[click](JaVaScRiPt:alert(1))")]
++    [InlineData("[click](vbscript:msgbox(1))")]
++    [InlineData("![pic](data:text/html;base64,PHNjcmlwdD4=)")]
++    public void ActiveContentLinks_AreNeutralised(string markdown)
++    {
++        var html = MarkdownRenderer.ToHtmlDocument(markdown, dark: false);
++        var body = html[html.IndexOf("<body>", StringComparison.Ordinal)..];
++
++        Assert.DoesNotContain("javascript:", body, StringComparison.OrdinalIgnoreCase);
++        Assert.DoesNotContain("vbscript:", body, StringComparison.OrdinalIgnoreCase);
++        Assert.DoesNotContain("src=\"data:", body, StringComparison.OrdinalIgnoreCase);
++        Assert.DoesNotContain("href=\"data:", body, StringComparison.OrdinalIgnoreCase);
++    }
++
++    [Fact]
++    public void NormalLinks_AreKept()
++    {
++        var html = MarkdownRenderer.ToHtmlDocument("[site](https://example.com/page) and <https://example.org>", dark: false);
++        Assert.Contains("href=\"https://example.com/page\"", html);
++        Assert.Contains("href=\"https://example.org\"", html);
++    }
++}
+diff --git a/NotesSyncApp.Tests/NoteMergerTests.cs b/NotesSyncApp.Tests/NoteMergerTests.cs
+new file mode 100644
+index 0000000..6dd7be1
+--- /dev/null
++++ b/NotesSyncApp.Tests/NoteMergerTests.cs
+@@ -0,0 +1,188 @@
++using NotesSyncApp;
++
++namespace NotesSyncApp.Tests;
++
++public class NoteMergerTests
++{
++    private static NoteItem Local(string title, string content, string tags, string baseTitle, string baseContent, string baseTags) =>
++        new()
++        {
++            Id = "n1",
++            Title = title,
++            Content = content,
++            Tags = tags,
++            SyncBase = NoteBaseSnapshot.Serialize(new NoteItem { Title = baseTitle, Content = baseContent, Tags = baseTags })
++        };
++
++    private static RemoteNoteDto Remote(string title, string content, string tags) =>
++        new() { Id = "n1", Title = title, Content = content, Tags = tags };
++
++    [Fact]
++    public void NoBase_FallsBackToConflict()
++    {
++        var local = new NoteItem { Id = "n1", Title = "T", Content = "x" };
++        Assert.False(NoteMerger.TryMerge(local, Remote("T2", "y", ""), out _, out var reason));
++        Assert.Contains("base", reason);
++    }
++
++    [Fact]
++    public void RemoteDeleted_CannotMerge()
++    {
++        var local = Local("T", "a", "", "T", "a", "");
++        var remote = new RemoteNoteDto { Id = "n1", IsDeleted = true, UpdatedAtUtc = "t2" };
++        Assert.False(NoteMerger.TryMerge(local, remote, out _, out _));
++    }
++
++    [Fact]
++    public void NonOverlappingEdits_AreBothKept()
++    {
++        const string b = "line1\nline2\nline3\nline4\nline5";
++        var local = Local("T", "L1\nline2\nline3\nline4\nline5", "", "T", b, "");
++        var remote = Remote("T", "line1\nline2\nline3\nline4\nR5", "");
++
++        Assert.True(NoteMerger.TryMerge(local, remote, out var merged, out var reason), reason);
++        Assert.Equal("L1\nline2\nline3\nline4\nR5", merged.Content);
++    }
++
++    [Fact]
++    public void SameLineEditedDifferently_IsConflict()
++    {
++        const string b = "line1\nline2\nline3";
++        var local = Local("T", "line1\nLOCAL\nline3", "", "T", b, "");
++        var remote = Remote("T", "line1\nREMOTE\nline3", "");
++
++        Assert.False(NoteMerger.TryMerge(local, remote, out _, out var reason));
++        Assert.Contains("content", reason);
++    }
++
++    [Fact]
++    public void SameEditOnBothSides_MergesOnce()
++    {
++        const string b = "line1\nline2\nline3";
++        var local = Local("T", "line1\nSAME\nline3", "", "T", b, "");
++        var remote = Remote("T", "line1\nSAME\nline3", "");
++
++        Assert.True(NoteMerger.TryMerge(local, remote, out var merged, out var reason), reason);
++        Assert.Equal("line1\nSAME\nline3", merged.Content);
++    }
++
++    [Fact]
++    public void InsertionsAtSamePoint_ConflictWhenDifferent()
++    {
++        var local = Local("T", "LOCAL\na\nb", "", "T", "a\nb", "");
++        var remote = Remote("T", "REMOTE\na\nb", "");
++        Assert.False(NoteMerger.TryMerge(local, remote, out _, out _));
++    }
++
++    [Fact]
++    public void InsertionsAtSamePoint_SameText_Merges()
++    {
++        var local = Local("T", "NEW\na\nb", "", "T", "a\nb", "");
++        var remote = Remote("T", "NEW\na\nb", "");
++        Assert.True(NoteMerger.TryMerge(local, remote, out var merged, out _));
++        Assert.Equal("NEW\na\nb", merged.Content);
++    }
++
++    [Fact]
++    public void LocalAppend_WithRemoteEditElsewhere_BothKept()
++    {
++        var local = Local("T", "A\nb\nappended", "", "T", "a\nb", "");
++        var remote = Remote("T", "a\nb", "");
++
++        Assert.True(NoteMerger.TryMerge(local, remote, out var merged, out var reason), reason);
++        Assert.Equal("A\nb\nappended", merged.Content);
++    }
++
++    [Fact]
++    public void Title_OneSideChanged_IsTaken()
++    {
++        var local = Local("Local", "x", "", "Base", "x", "");
++        var remote = Remote("Base", "y", "");
++        Assert.True(NoteMerger.TryMerge(local, remote, out var merged, out _));
++        Assert.Equal("Local", merged.Title);
++
++        var local2 = Local("Base", "x", "", "Base", "x", "");
++        var remote2 = Remote("Remote", "y", "");
++        Assert.True(NoteMerger.TryMerge(local2, remote2, out var merged2, out _));
++        Assert.Equal("Remote", merged2.Title);
++    }
++
++    [Fact]
++    public void Title_ChangedOnBothSidesDifferently_IsConflict()
++    {
++        var local = Local("Local", "x", "", "Base", "x", "");
++        var remote = Remote("Remote", "x", "");
++        Assert.False(NoteMerger.TryMerge(local, remote, out _, out var reason));
++        Assert.Contains("title", reason);
++    }
++
++    [Fact]
++    public void Tags_UnionOfAdditionsAndRemovals()
++    {
++        var local = Local("T", "x", "work, urgent", "T", "x", "work, home");
++        var remote = Remote("T", "x", "work, home, travel");
++
++        Assert.True(NoteMerger.TryMerge(local, remote, out var merged, out var reason), reason);
++        Assert.Equal("work, urgent, travel", merged.Tags);
++    }
++
++    [Fact]
++    public void Tags_AddOnOneSideAndRemoveOnTheOther_BothApply()
++    {
++        Assert.True(NoteMerger.TryMergeTags("work", "work, urgent", "", out var merged));
++        Assert.Equal("urgent", merged);
++    }
++
++    [Fact]
++    public void LinksDiffer_FallsBackToConflict()
++    {
++        var local = Local("T", "x", "", "T", "x", "");
++        local.Links.Add(new NoteLink { Id = "l1", NoteId = "n1", Title = "a", Url = "https://a" });
++        var remote = Remote("T", "x", "");
++
++        Assert.False(NoteMerger.TryMerge(local, remote, out _, out var reason));
++        Assert.Contains("links", reason);
++    }
++
++    [Fact]
++    public void AttachmentsDiffer_FallsBackToConflict()
++    {
++        var local = Local("T", "x", "", "T", "x", "");
++        local.Attachments.Add(new NoteAttachment { Id = "a1", NoteId = "n1", FileName = "f.txt", LocalPath = "f" });
++        var remote = Remote("T", "x", "");
++
++        Assert.False(NoteMerger.TryMerge(local, remote, out _, out var reason));
++        Assert.Contains("attachments", reason);
++    }
++
++    [Fact]
++    public void SameLinksOnBothSides_StillMerges()
++    {
++        var local = Local("T", "local body", "", "T", "base", "");
++        local.Links.Add(new NoteLink { Id = "l1", NoteId = "n1", Title = "a", Url = "https://a" });
++        var remote = Remote("T", "remote body", "");
++        remote.Links.Add(new RemoteLinkDto { Id = "l1", Title = "a", Url = "https://a" });
++
++        // Content differs only on... remote changed the single line; local changed the same line too -> conflict.
++        Assert.False(NoteMerger.TryMerge(local, remote, out _, out _));
++
++        // With non-overlapping content changes the shared link list does not block the merge.
++        var local2 = Local("T", "LOCAL\nbase line\ntail", "", "T", "base line\ntail", "");
++        local2.Links.Add(new NoteLink { Id = "l1", NoteId = "n1", Title = "a", Url = "https://a" });
++        var remote2 = Remote("T", "base line\ntail\nremote added", "");
++        remote2.Links.Add(new RemoteLinkDto { Id = "l1", Title = "a", Url = "https://a" });
++        Assert.True(NoteMerger.TryMerge(local2, remote2, out var merged2, out var reason));
++        Assert.Equal("LOCAL\nbase line\ntail\nremote added", merged2.Content);
++    }
++
++    [Fact]
++    public void CrlfContent_PreservesLineEndings()
++    {
++        var baseContent = "a\r\nb\r\nc";
++        var local = Local("T", "A\r\nb\r\nc", "", "T", baseContent, "");
++        var remote = Remote("T", "a\r\nb\r\nC", "");
++
++        Assert.True(NoteMerger.TryMerge(local, remote, out var merged, out var reason), reason);
++        Assert.Equal("A\r\nb\r\nC", merged.Content);
++    }
++}
+diff --git a/NotesSyncApp.Tests/NotesSyncApp.Tests.csproj b/NotesSyncApp.Tests/NotesSyncApp.Tests.csproj
+new file mode 100644
+index 0000000..a354bbc
+--- /dev/null
++++ b/NotesSyncApp.Tests/NotesSyncApp.Tests.csproj
+@@ -0,0 +1,25 @@
++<Project Sdk="Microsoft.NET.Sdk">
++
++  <PropertyGroup>
++    <TargetFramework>net8.0</TargetFramework>
++    <Nullable>enable</Nullable>
++    <ImplicitUsings>enable</ImplicitUsings>
++    <IsPackable>false</IsPackable>
++    <RootNamespace>NotesSyncApp.Tests</RootNamespace>
++  </PropertyGroup>
++
++  <ItemGroup>
++    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
++    <PackageReference Include="xunit" Version="2.9.2" />
++    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
++  </ItemGroup>
++
++  <ItemGroup>
++    <Using Include="Xunit" />
++  </ItemGroup>
++
++  <ItemGroup>
++    <ProjectReference Include="..\NotesSyncApp.Core\NotesSyncApp.Core.csproj" />
++  </ItemGroup>
++
++</Project>
+diff --git a/NotesSyncApp.Tests/SyncEngineTests.cs b/NotesSyncApp.Tests/SyncEngineTests.cs
+new file mode 100644
+index 0000000..1cb0b94
+--- /dev/null
++++ b/NotesSyncApp.Tests/SyncEngineTests.cs
+@@ -0,0 +1,448 @@
++using Microsoft.Data.Sqlite;
++using NotesSyncApp;
++
++namespace NotesSyncApp.Tests;
++
++/// <summary>In-memory remote used to drive <see cref="SyncEngine"/> without any network.</summary>
++internal sealed class FakeBackend : ISyncBackend
++{
++    public Dictionary<string, RemoteNoteDto> Notes { get; } = new();
++    public Dictionary<string, byte[]> Attachments { get; } = new();
++    public bool HasChanges { get; set; } = true;
++    public int ListCalls { get; private set; }
++    public int UploadCalls { get; private set; }
++    public int DownloadCalls { get; private set; }
++    public int ResetCalls { get; private set; }
++    public Func<NoteItem, bool> FailUploadFor { get; set; } = _ => false;
++
++    public void Put(RemoteNoteDto dto) => Notes[dto.Id + ".json"] = dto;
++
++    public RemoteNoteDto? Get(string noteId) => Notes.TryGetValue(noteId + ".json", out var d) ? d : null;
++
++    public Task EnsureReadyAsync(CancellationToken ct) => Task.CompletedTask;
++
++    public Task<IReadOnlyDictionary<string, RemoteNoteRef>> ListNoteFilesAsync(CancellationToken ct)
++    {
++        ListCalls++;
++        IReadOnlyDictionary<string, RemoteNoteRef> map = Notes.ToDictionary(
++            kvp => kvp.Value.Id,
++            kvp => new RemoteNoteRef(kvp.Key, kvp.Value.UpdatedAtUtc));
++        return Task.FromResult(map);
++    }
++
++    public Task<RemoteNoteDto?> DownloadNoteAsync(string fileId, CancellationToken ct)
++    {
++        DownloadCalls++;
++        return Task.FromResult(Notes.TryGetValue(fileId, out var dto) ? dto : null);
++    }
++
++    public Task<string> UploadNoteAsync(NoteItem note, string? existingFileId, CancellationToken ct)
++    {
++        UploadCalls++;
++        if (FailUploadFor(note)) throw new IOException("simulated upload failure");
++
++        foreach (var att in note.Attachments.Where(a => string.IsNullOrEmpty(a.DriveFileId)))
++            att.DriveFileId = "att-" + att.Id;
++
++        var fileId = existingFileId ?? note.Id + ".json";
++        Notes[fileId] = RemoteDtoFactory.ToRemoteDto(note);
++        return Task.FromResult(fileId);
++    }
++
++    public Task DownloadAttachmentAsync(string fileId, string destinationPath, CancellationToken ct)
++    {
++        if (!Attachments.TryGetValue(fileId, out var bytes))
++            throw new FileNotFoundException("attachment not found", fileId);
++        File.WriteAllBytes(destinationPath, bytes);
++        return Task.CompletedTask;
++    }
++
++    public Task<bool> HasRemoteChangesAsync(CancellationToken ct) => Task.FromResult(HasChanges);
++
++    public void ResetChangeCursor() => ResetCalls++;
++}
++
++public sealed class TempStore : IDisposable
++{
++    public string Dir { get; } = Path.Combine(Path.GetTempPath(), "nsa-tests-" + Guid.NewGuid().ToString("N"));
++    public LocalStore Store { get; }
++
++    public TempStore()
++    {
++        Store = new LocalStore(Dir);
++    }
++
++    public void Dispose()
++    {
++        try
++        {
++            SqliteConnection.ClearAllPools();
++            Directory.Delete(Dir, recursive: true);
++        }
++        catch { }
++    }
++}
++
++public class SyncEngineTests
++{
++    private const string T0 = "2026-01-01T00:00:00.0000000Z";
++    private const string T1 = "2026-01-02T00:00:00.0000000Z";
++
++    private static NoteItem SeedSynced(LocalStore store, FakeBackend backend, string id, string content, string tags = "")
++    {
++        var note = new NoteItem
++        {
++            Id = id,
++            Title = "Note " + id,
++            Content = content,
++            Tags = tags,
++            UpdatedAtUtc = T0,
++            LastSyncedUtc = T0,
++            IsDirty = false,
++            DriveFileId = id + ".json",
++            SyncBase = NoteBaseSnapshot.Serialize(new NoteItem { Title = "Note " + id, Content = content, Tags = tags })
++        };
++        store.SaveNoteFromSync(note);
++        backend.Put(new RemoteNoteDto { Id = id, Title = note.Title, Content = content, Tags = tags, UpdatedAtUtc = T0 });
++        return note;
++    }
++
++    [Fact]
++    public async Task PushOnly_UploadsDirtyNoteAndMarksItClean()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "p1", Title = "New", Content = "hello" });
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.True(outcome.PushedChanges);
++        Assert.False(outcome.PulledChanges);
++        Assert.Equal(0, outcome.FailedNotes);
++        Assert.Equal(1, backend.UploadCalls);
++
++        var remote = backend.Get("p1");
++        Assert.NotNull(remote);
++        Assert.Equal("hello", remote!.Content);
++
++        var local = tmp.Store.GetNoteById("p1")!;
++        Assert.False(local.IsDirty);
++        Assert.Equal(local.UpdatedAtUtc, local.LastSyncedUtc);
++        Assert.NotNull(local.SyncBase);
++        Assert.False(tmp.Store.HasPendingLocalChanges());
++
++        // A second run has nothing to do.
++        var second = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++        Assert.False(second.PushedChanges);
++        Assert.False(second.PulledChanges);
++        Assert.Equal(1, backend.UploadCalls);
++    }
++
++    [Fact]
++    public async Task PullOnly_DownloadsNewRemoteNote()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        backend.Put(new RemoteNoteDto { Id = "r1", Title = "Remote", Content = "from drive", Tags = "a, b", UpdatedAtUtc = T0 });
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.True(outcome.PulledChanges);
++        Assert.False(outcome.PushedChanges);
++
++        var local = tmp.Store.GetNoteById("r1");
++        Assert.NotNull(local);
++        Assert.Equal("from drive", local!.Content);
++        Assert.False(local.IsDirty);
++        Assert.Equal(T0, local.LastSyncedUtc);
++        Assert.NotNull(local.SyncBase);
++    }
++
++    [Fact]
++    public async Task PullOnly_UpdatesCleanLocalNoteWhenRemoteChanged()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        SeedSynced(tmp.Store, backend, "n1", "old body");
++        backend.Get("n1")!.Content = "new body";
++        backend.Get("n1")!.UpdatedAtUtc = T1;
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.True(outcome.PulledChanges);
++        Assert.False(outcome.PushedChanges);
++        var local = tmp.Store.GetNoteById("n1")!;
++        Assert.Equal("new body", local.Content);
++        Assert.Equal(T1, local.LastSyncedUtc);
++        Assert.False(local.IsDirty);
++    }
++
++    [Fact]
++    public async Task BothChanged_NonOverlapping_IsThreeWayMergedAndPushed()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        SeedSynced(tmp.Store, backend, "n1", "line1\nline2\nline3");
++
++        var local = tmp.Store.GetNoteById("n1")!;
++        local.Content = "LOCAL1\nline2\nline3";
++        tmp.Store.SaveNoteFromUi(local);
++
++        var remote = backend.Get("n1")!;
++        remote.Content = "line1\nline2\nREMOTE3";
++        remote.UpdatedAtUtc = T1;
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.Equal(1, outcome.MergedNotes);
++        Assert.True(outcome.PushedChanges);
++        Assert.True(outcome.PulledChanges);
++        Assert.Equal(0, outcome.FailedNotes);
++        Assert.Equal("LOCAL1\nline2\nREMOTE3", backend.Get("n1")!.Content);
++
++        var merged = tmp.Store.GetNoteById("n1")!;
++        Assert.Equal("LOCAL1\nline2\nREMOTE3", merged.Content);
++        Assert.False(merged.IsDirty);
++        Assert.Equal(merged.UpdatedAtUtc, merged.LastSyncedUtc);
++        Assert.Contains("LOCAL1", NoteBaseSnapshot.TryParse(merged.SyncBase)!.Content);
++
++        // No conflict copy was created.
++        Assert.Empty(tmp.Store.GetConflictCopies());
++    }
++
++    [Fact]
++    public async Task BothChanged_SameLine_IsThreeWayMergedWhenIdentical()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        SeedSynced(tmp.Store, backend, "n1", "a\nb");
++
++        var local = tmp.Store.GetNoteById("n1")!;
++        local.Content = "SAME\nb";
++        tmp.Store.SaveNoteFromUi(local);
++        var remote = backend.Get("n1")!;
++        remote.Content = "SAME\nb";
++        remote.UpdatedAtUtc = T1;
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.Equal(1, outcome.MergedNotes);
++        Assert.Equal("SAME\nb", tmp.Store.GetNoteById("n1")!.Content);
++        Assert.Empty(tmp.Store.GetConflictCopies());
++    }
++
++    [Fact]
++    public async Task BothChanged_ConflictingLine_CreatesConflictCopyAndTakesRemote()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        SeedSynced(tmp.Store, backend, "n1", "line1\nline2");
++
++        var local = tmp.Store.GetNoteById("n1")!;
++        local.Content = "LOCAL\nline2";
++        tmp.Store.SaveNoteFromUi(local);
++
++        var remote = backend.Get("n1")!;
++        remote.Content = "REMOTE\nline2";
++        remote.UpdatedAtUtc = T1;
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.Equal(0, outcome.MergedNotes);
++        Assert.True(outcome.PulledChanges);
++        Assert.True(outcome.PushedChanges);
++
++        // The original now holds the remote version.
++        var original = tmp.Store.GetNoteById("n1")!;
++        Assert.Equal("REMOTE\nline2", original.Content);
++        Assert.False(original.IsDirty);
++
++        // The local version was preserved as a conflict copy and uploaded.
++        var copies = tmp.Store.GetConflictCopies();
++        Assert.Single(copies);
++        Assert.Equal("LOCAL\nline2", copies[0].Content);
++        Assert.Equal("n1", copies[0].ConflictOf);
++        Assert.NotNull(backend.Get(copies[0].Id));
++        Assert.Equal("n1", backend.Get(copies[0].Id)!.ConflictOf);
++    }
++
++    [Fact]
++    public async Task PerNoteFailure_DoesNotBlockOtherNotes()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "bad", Title = "Bad", Content = "x" });
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "good", Title = "Good", Content = "y" });
++        backend.FailUploadFor = n => n.Id == "bad";
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.Equal(1, outcome.FailedNotes);
++        Assert.Single(outcome.Errors);
++        Assert.True(outcome.PushedChanges);
++        Assert.Null(backend.Get("bad"));
++        Assert.NotNull(backend.Get("good"));
++        Assert.True(tmp.Store.GetNoteById("bad")!.IsDirty);
++        Assert.False(tmp.Store.GetNoteById("good")!.IsDirty);
++    }
++
++    [Fact]
++    public async Task PerNoteFailure_OnDownload_IsIsolated()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend { HasChanges = true };
++        backend.Put(new RemoteNoteDto { Id = "ok", Title = "OK", Content = "fine", UpdatedAtUtc = T0 });
++        backend.Put(new RemoteNoteDto
++        {
++            Id = "broken",
++            Title = "Broken",
++            Content = "x",
++            UpdatedAtUtc = T0,
++            Attachments = new List<RemoteAttachmentDto> { new() { Id = "a1", FileName = "missing.bin", DriveFileId = "no-such-attachment" } }
++        });
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        // Missing attachments are tolerated (note still imports), so nothing fails here.
++        Assert.Equal(0, outcome.FailedNotes);
++        Assert.NotNull(tmp.Store.GetNoteById("ok"));
++        Assert.NotNull(tmp.Store.GetNoteById("broken"));
++    }
++
++    [Fact]
++    public async Task PeriodicPoll_WhenCleanAndNoRemoteChanges_SkipsListing()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend { HasChanges = false };
++        SeedSynced(tmp.Store, backend, "n1", "body");
++
++        var engine = new SyncEngine(tmp.Store, backend);
++        var outcome = await engine.RunAsync(isPeriodicPoll: true, CancellationToken.None);
++
++        Assert.True(outcome.SkippedAsUpToDate);
++        Assert.Equal(0, backend.ListCalls);
++
++        // Once something happened remotely, the poll lists and reconciles.
++        backend.HasChanges = true;
++        await engine.RunAsync(isPeriodicPoll: true, CancellationToken.None);
++        Assert.Equal(1, backend.ListCalls);
++
++        // A local pending change always reconciles, even if the remote says "nothing new".
++        backend.HasChanges = false;
++        var local = tmp.Store.GetNoteById("n1")!;
++        local.Content = "edited";
++        tmp.Store.SaveNoteFromUi(local);
++        await engine.RunAsync(isPeriodicPoll: true, CancellationToken.None);
++        Assert.Equal(2, backend.ListCalls);
++        Assert.Equal("edited", backend.Get("n1")!.Content);
++    }
++
++    [Fact]
++    public async Task LocalDelete_IsPushedAsTombstone()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        SeedSynced(tmp.Store, backend, "n1", "body");
++
++        tmp.Store.SoftDeleteNote("n1");
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.True(outcome.PushedChanges);
++        Assert.True(backend.Get("n1")!.IsDeleted);
++        Assert.False(tmp.Store.GetNoteById("n1")!.IsDirty);
++    }
++
++    [Fact]
++    public async Task RemoteDelete_IsPulledAndHidesNote()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        SeedSynced(tmp.Store, backend, "n1", "body");
++
++        var remote = backend.Get("n1")!;
++        remote.IsDeleted = true;
++        remote.Content = "";
++        remote.UpdatedAtUtc = T1;
++
++        var outcome = await new SyncEngine(tmp.Store, backend).RunAsync(false, CancellationToken.None);
++
++        Assert.False(outcome.PushedChanges);
++        Assert.True(tmp.Store.GetNoteById("n1")!.IsDeleted);
++        Assert.DoesNotContain(tmp.Store.GetVisibleNotes(), n => n.Id == "n1");
++    }
++
++    [Fact]
++    public async Task Cancellation_IsRethrown()
++    {
++        using var tmp = new TempStore();
++        var backend = new FakeBackend();
++        tmp.Store.SaveNoteFromUi(new NoteItem { Id = "p1", Title = "New", Content = "hello" });
++
++        using var cts = new CancellationTokenSource();
++        cts.Cancel();
++
++        await Assert.ThrowsAnyAsync<OperationCanceledException>(
++            () => new SyncEngine(tmp.Store, backend).RunAsync(false, cts.Token));
++        Assert.Equal(0, backend.UploadCalls);
++    }
++}
++
++public class LocalFolderBackendTests
++{
++    [Fact]
++    public async Task TwoStores_RoundTripNoteAndAttachment()
++    {
++        using var storeA = new TempStore();
++        using var storeB = new TempStore();
++        var shareDir = Path.Combine(Path.GetTempPath(), "nsa-share-" + Guid.NewGuid().ToString("N"));
++        Directory.CreateDirectory(shareDir);
++
++        try
++        {
++            var sourceFile = Path.Combine(shareDir, "source-attachment.txt");
++            File.WriteAllText(sourceFile, "attachment-content-123");
++
++            var note = new NoteItem { Id = "n1", Title = "Shared", Content = "hello folder", Tags = "alpha" };
++            note.Attachments.Add(new NoteAttachment
++            {
++                Id = "a1",
++                NoteId = "n1",
++                FileName = "my file.txt",
++                LocalPath = sourceFile
++            });
++            storeA.Store.SaveNoteFromUi(note);
++
++            var backendA = new LocalFolderSyncBackend(shareDir, storeA.Store);
++            await new SyncEngine(storeA.Store, backendA).RunAsync(false, CancellationToken.None);
++
++            Assert.True(File.Exists(Path.Combine(shareDir, "Notes", "n1.json")));
++            Assert.Single(Directory.GetFiles(Path.Combine(shareDir, "Attachments")));
++
++            var backendB = new LocalFolderSyncBackend(shareDir, storeB.Store);
++            var outcomeB = await new SyncEngine(storeB.Store, backendB).RunAsync(false, CancellationToken.None);
++
++            Assert.True(outcomeB.PulledChanges);
++            var noteB = storeB.Store.GetNoteById("n1")!;
++            Assert.Equal("hello folder", noteB.Content);
++            Assert.Equal("alpha", noteB.Tags);
++            Assert.False(noteB.IsDirty);
++            var attB = Assert.Single(noteB.Attachments);
++            Assert.Equal("my file.txt", attB.FileName);
++            Assert.True(File.Exists(attB.LocalPath));
++            Assert.Equal("attachment-content-123", File.ReadAllText(attB.LocalPath));
++
++            // Edit in B, push, then pull into A.
++            noteB.Content = "edited in B";
++            storeB.Store.SaveNoteFromUi(noteB);
++            await new SyncEngine(storeB.Store, backendB).RunAsync(false, CancellationToken.None);
++            var outcomeA = await new SyncEngine(storeA.Store, backendA).RunAsync(false, CancellationToken.None);
++
++            Assert.True(outcomeA.PulledChanges);
++            Assert.Equal("edited in B", storeA.Store.GetNoteById("n1")!.Content);
++        }
++        finally
++        {
++            try { Directory.Delete(shareDir, recursive: true); } catch { }
++        }
++    }
++}
+diff --git a/NotesSyncApp.csproj b/NotesSyncApp.csproj
+index 13efd8a..a5c2fab 100644
+--- a/NotesSyncApp.csproj
++++ b/NotesSyncApp.csproj
+@@ -8,11 +8,19 @@
+     <UseWPF>true</UseWPF>
+     <UseWindowsForms>true</UseWindowsForms>
+     <ApplicationIcon>app.ico</ApplicationIcon>
+-    <Version>1.3.0</Version>
++    <Version>1.4.0</Version>
+     <AssemblyTitle>My Notes App</AssemblyTitle>
+     <Product>NotesSyncApp</Product>
+   </PropertyGroup>
+ 
++  <ItemGroup>
++    <!-- Sub-projects live inside this folder but are built on their own. -->
++    <Compile Remove="NotesSyncApp.Core\**;NotesSyncApp.Tests\**" />
++    <EmbeddedResource Remove="NotesSyncApp.Core\**;NotesSyncApp.Tests\**" />
++    <None Remove="NotesSyncApp.Core\**;NotesSyncApp.Tests\**" />
++    <Page Remove="NotesSyncApp.Core\**;NotesSyncApp.Tests\**" />
++  </ItemGroup>
++
+   <ItemGroup>
+     <Using Remove="System.Windows.Forms" />
+     <Using Remove="System.Drawing" />
+@@ -22,11 +30,15 @@
+   <ItemGroup>
+     <PackageReference Include="Google.Apis.Drive.v3" Version="1.68.0.3627" />
+     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.10" />
+-    <PackageReference Include="Markdig" Version="0.37.0" />
+     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2739.15" />
+     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+   </ItemGroup>
+ 
++  <ItemGroup>
++    <!-- Models, SQLite store, Markdown renderer and the sync engine are platform-neutral and unit-tested. -->
++    <ProjectReference Include="NotesSyncApp.Core\NotesSyncApp.Core.csproj" />
++  </ItemGroup>
++
+   <ItemGroup>
+     <Resource Include="app.ico" />
+     <None Update="credentials.json" CopyToOutputDirectory="PreserveNewest" Condition="Exists('credentials.json')" />
+diff --git a/NotesSyncApp.sln b/NotesSyncApp.sln
+index 80e8b75..bd0bc16 100644
+--- a/NotesSyncApp.sln
++++ b/NotesSyncApp.sln
+@@ -5,6 +5,10 @@ VisualStudioVersion = 17.0.31903.59
+ MinimumVisualStudioVersion = 10.0.40219.1
+ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NotesSyncApp", "NotesSyncApp.csproj", "{9993AA0F-E965-4679-A983-08C36E9937B4}"
+ EndProject
++Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NotesSyncApp.Core", "NotesSyncApp.Core\NotesSyncApp.Core.csproj", "{209D2774-839F-4453-83CF-2885E55A84EB}"
++EndProject
++Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NotesSyncApp.Tests", "NotesSyncApp.Tests\NotesSyncApp.Tests.csproj", "{33A25A4C-091A-4A68-BBAD-158ED005525A}"
++EndProject
+ Global
+ 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+ 		Debug|Any CPU = Debug|Any CPU
+@@ -18,5 +22,13 @@ Global
+ 		{9993AA0F-E965-4679-A983-08C36E9937B4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+ 		{9993AA0F-E965-4679-A983-08C36E9937B4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+ 		{9993AA0F-E965-4679-A983-08C36E9937B4}.Release|Any CPU.Build.0 = Release|Any CPU
++		{209D2774-839F-4453-83CF-2885E55A84EB}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
++		{209D2774-839F-4453-83CF-2885E55A84EB}.Debug|Any CPU.Build.0 = Debug|Any CPU
++		{209D2774-839F-4453-83CF-2885E55A84EB}.Release|Any CPU.ActiveCfg = Release|Any CPU
++		{209D2774-839F-4453-83CF-2885E55A84EB}.Release|Any CPU.Build.0 = Release|Any CPU
++		{33A25A4C-091A-4A68-BBAD-158ED005525A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
++		{33A25A4C-091A-4A68-BBAD-158ED005525A}.Debug|Any CPU.Build.0 = Debug|Any CPU
++		{33A25A4C-091A-4A68-BBAD-158ED005525A}.Release|Any CPU.ActiveCfg = Release|Any CPU
++		{33A25A4C-091A-4A68-BBAD-158ED005525A}.Release|Any CPU.Build.0 = Release|Any CPU
+ 	EndGlobalSection
+ EndGlobal
+diff --git a/README.md b/README.md
+index 0e17e6f..0b2f23e 100644
+--- a/README.md
++++ b/README.md
+@@ -8,14 +8,20 @@ Write Markdown notes, tag them, attach files, and use the same notes on every ma
+ - **Markdown notes** with live preview (WebView2 + Markdig), tags, external links and file attachments
+ - **Local first** — all data lives in a SQLite database on your PC; sync is optional
+ - **Google Drive sync** using the limited `drive.file` scope (the app only sees files it created)
+-- **Conflict handling** — when the same note changed on two devices, a conflict copy is kept and a
+-  dedicated resolution window lets you keep one side or both
++- **Three-way merge** — when the same note changed on two devices, edits to different lines, titles or
++  tags are merged automatically; only genuinely overlapping changes fall back to a conflict copy and
++  the dedicated resolution window
+ - **Change-feed aware polling** — idle background polls query Drive's change feed instead of re-listing
+   every note, and back off up to 5 minutes when nothing is happening
++- **Robust sync** — one failing note never blocks the rest of a run; failures are classified (sign-in
++  expired, offline, rate limit) so the app can react; a sync stops cleanly when the app quits
++- **Fast full-text search** over title, body and tags (SQLite FTS5)
+ - **Consistent backups** — one click creates a zip with a transactionally consistent database snapshot
+   and your attachments; restore is built in
+ - **Tray icon, start with Windows, light / dark theme, activity log**
+ - **Single-file release** — self-contained `win-x64` zip published from a git tag
++- **Unit tests** — the sync engine, merge, SQLite store and renderer are covered by xUnit tests that
++  run on any platform
+ 
+ ## Requirements
+ 
+@@ -61,12 +67,19 @@ dotnet publish NotesSyncApp.csproj -c Release -r win-x64 --self-contained true ^
+   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+ ```
+ 
+-Pushing a `v*` tag (for example `v1.3.0`) runs the GitHub Actions release workflow, which publishes
+-the app with the version taken from the tag and attaches `NotesSyncApp-win-x64.zip` to the release.
+-The version shown by the app comes from the assembly (see `NotesSyncApp.csproj` / the tag), so do not
+-hard-code it in source.
++Pushing a `v*` tag (for example `v1.4.0`) runs the GitHub Actions release workflow, which runs the
++unit tests, publishes the app with the version taken from the tag and attaches
++`NotesSyncApp-win-x64.zip` to the release. The version shown by the app comes from the assembly
++(see `NotesSyncApp.csproj` / the tag), so do not hard-code it in source.
+ 
+-> The project targets `net8.0-windows` (WPF), so it builds and runs on Windows only.
++The project targets `net8.0-windows` (WPF), so it builds and runs on Windows only. The sync engine,
++SQLite store and renderer live in the platform-neutral `NotesSyncApp.Core` project, so the tests
++(and the app compile check) also run on Linux/macOS:
++
++```bash
++dotnet test NotesSyncApp.Tests/NotesSyncApp.Tests.csproj -c Release
++dotnet build NotesSyncApp.csproj -c Release -p:EnableWindowsTargeting=true
++```
+ 
+ ## Where the data lives
+ 
+@@ -96,16 +109,35 @@ Everything is stored under `%LocalAppData%\NotesSyncApp`:
+ - Each note is stored on Drive as `Notes/<noteId>.json` with its title, content, tags, links and
+   attachment metadata; the remote modification timestamp is mirrored in the file's
+   `appProperties.noteUpdatedUtc`.
+-- A local note has `IsDirty` (edited but not uploaded) and `LastSyncedUtc` (the remote timestamp seen at
+-  the last successful sync). Deletes are tombstones (`IsDeleted`).
+-- On sync: local-only edits are pushed, remote-only edits are pulled, and when both sides changed a
+-  conflict copy is created locally and uploaded; the remote version becomes the note.
++- A local note has `IsDirty` (edited but not uploaded), `LastSyncedUtc` (the remote timestamp seen at
++  the last successful sync) and `SyncBase` (a snapshot of title, content and tags at that sync, used as
++  the common ancestor for merging). Deletes are tombstones (`IsDeleted`).
++- The reconciliation logic lives in `SyncEngine` and talks to the remote through `ISyncBackend`;
++  `GoogleDriveSyncService` is the Drive implementation and `LocalFolderSyncBackend` mirrors notes into
++  a plain folder (used by the tests, handy for a shared drive or network folder).
++- On sync: local-only edits are pushed and remote-only edits are pulled. If both sides changed, the
++  engine performs a three-way merge against `SyncBase`: title is a scalar, tags are a set, and the body
++  is merged line by line (diff3). When the result is clean it is saved and pushed; when the same lines
++  were changed differently (or links/attachments changed on both sides) the local version is kept as a
++  conflict copy and uploaded, and the remote version becomes the note.
++- Every note is processed inside its own error guard: a problem with one note is counted and logged
++  without stopping the rest of the sync.
+ - Background polling every *N* seconds (default 30, configurable) first asks Drive's change feed
+   whether any note file changed. If nothing changed locally or remotely, the full sync is skipped.
+-  After three consecutive idle polls the interval grows by 1.5× per poll, up to 5 minutes; any local
+-  edit or manual sync resets it.
++- Polling slows down when there is nothing to do: after three consecutive idle or failed polls the
++  interval grows by 1.5× per poll, up to 5 minutes; any local edit, change or manual sync resets it.
++- Failures are classified. An expired sign-in stops background polling and asks you to connect again;
++  offline and rate-limit failures simply retry on the next poll.
++- Syncing stops promptly when you exit the app instead of being cut off mid-write.
+ - Signing out (**Disconnect Google Drive**) removes the encrypted token and the stored change cursor.
+ 
++## Search
++
++Typing in the search box runs a full-text query (SQLite FTS5) over title, body and tags; each word is
++matched as a prefix, so `ban banana` finds notes containing both. Results are then narrowed by the tag
++dropdown. The index is kept in sync by database triggers and back-filled automatically for databases
++created by older versions.
++
+ ## Settings
+ 
+ **Tools → Settings...**: start with Windows (minimized to tray), minimize to tray on close,
+@@ -113,18 +145,23 @@ connect & sync on startup, background sync interval (15–120 s), view the sync
+ 
+ ## Project layout
+ 
+-| File | Responsibility |
++| Path | Responsibility |
+ | --- | --- |
++| `NotesSyncApp.Core/` | Platform-neutral library (also referenced by the tests) |
++| `NotesSyncApp.Core/Models.cs` | Data models, remote DTOs, sync base snapshot |
++| `NotesSyncApp.Core/LocalStore*.cs` | SQLite schema, CRUD, conflicts, FTS5 index |
++| `NotesSyncApp.Core/Sync/` | `ISyncBackend` / `ISyncLocalStore`, `SyncEngine`, `NoteMerger`, `LocalFolderSyncBackend`, failure classification |
++| `NotesSyncApp.Core/MarkdownRenderer.cs` | Markdown → HTML for the WebView2 preview (raw HTML disabled, active URLs removed) |
++| `NotesSyncApp.Tests/` | xUnit tests for the merger, sync engine, local folder backend, store, FTS and renderer (no WPF needed) |
+ | `App.xaml(.cs)` | Application entry, `--minimized` argument |
+ | `MainWindow.*` | Editor UI, search/tag filter, tray icon, timers, backup/restore commands |
+-| `LocalStore*.cs` | SQLite schema, CRUD, conflict copies and resolution |
+-| `GoogleDriveSyncService.cs` | Drive auth, sync loop, change-feed polling, attachments |
++| `GoogleDriveSyncService.cs` | Drive auth, Drive implementation of `ISyncBackend`, change-feed polling, attachments |
+ | `SecureTokenStore.cs` | DPAPI-encrypted `IDataStore` + migration of legacy plain-text tokens |
+ | `AppServices.cs` | Activity log, startup registration, backup/restore, settings model |
+-| `MarkdownRenderer.cs` | Markdown → HTML for the WebView2 preview (raw HTML disabled) |
+ | `ConflictWindow.*`, `SettingsWindow.*`, `LogWindow.*` | Dialogs |
+-| `Models.cs`, `ThemeManager.cs`, `AppInfo.cs` | Data models, theming, version |
+-| `.github/workflows/release.yml` | Tag-triggered Windows release build |
++| `ThemeManager.cs`, `AppInfo.cs` | Theming, version |
++| `.github/workflows/ci.yml` | Runs the unit tests and a compile check on every push / pull request |
++| `.github/workflows/release.yml` | Tag-triggered Windows release build (runs tests first) |
+ 
+ ## Security notes
+ 
+@@ -140,7 +177,12 @@ connect & sync on startup, background sync interval (15–120 s), view the sync
+ - Windows only; one Google account per Windows user profile.
+ - Attachment removals are not propagated to Drive, and remote attachment files are not deleted.
+ - Files in Drive that were not created by this app are invisible to it (`drive.file` scope).
++- Automatic merging is line-based. Two devices editing the same line — or both changing links or
++  attachments — still produce a conflict copy, and notes that were never synced since this version
++  have no common ancestor, so their first two-sided conflict also falls back to a conflict copy.
+ - Deletion vs. edit conflicts on different devices are resolved in favour of the remote version.
++- The local-folder backend is part of the core library and the tests; the desktop UI syncs with Google
++  Drive only.
+ 
+ ## License
+ 

@@ -8,9 +8,15 @@ on:
 permissions:
   contents: write
 
+# Never run two releases for the same tag at the same time; let a running release finish.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -18,15 +24,46 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+          cache: true
+          cache-dependency-path: "**/*.csproj"
+
+      - name: Run unit tests
+        run: dotnet test NotesSyncApp.Tests/NotesSyncApp.Tests.csproj -c Release --nologo
+
+      - name: Read version from tag
+        id: version
+        shell: bash
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the tag matches the project version
+        shell: pwsh
+        run: |
+          [xml]$csproj = Get-Content -Raw NotesSyncApp.csproj
+          $projectVersion = @($csproj.Project.PropertyGroup.Version | Where-Object { $_ }) | Select-Object -First 1
+          $tagVersion = "${{ steps.version.outputs.version }}"
+          if ($projectVersion -ne $tagVersion) {
+            throw "Tag v$tagVersion does not match <Version>$projectVersion</Version> in NotesSyncApp.csproj. Bump the version in the project file (or move the tag) and release again."
+          }
+          Write-Host "Tag v$tagVersion matches <Version>$projectVersion</Version>."
 
       - name: Publish single-file app
-        run: dotnet publish NotesSyncApp.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+        run: dotnet publish NotesSyncApp.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:Version=${{ steps.version.outputs.version }} -o publish --nologo
 
       - name: Zip the app
         run: Compress-Archive -Path publish\* -DestinationPath NotesSyncApp-win-x64.zip
 
+      - name: Create SHA-256 checksum file
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -Path NotesSyncApp-win-x64.zip).Hash.ToLowerInvariant()
+          # LF-terminated and lowercase so `sha256sum -c SHA256SUMS.txt` works on Linux/macOS as well as PowerShell.
+          [System.IO.File]::WriteAllText("SHA256SUMS.txt", "$hash  NotesSyncApp-win-x64.zip`n")
+          Get-Content SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: NotesSyncApp-win-x64.zip
+          files: |
+            NotesSyncApp-win-x64.zip
+            SHA256SUMS.txt
           generate_release_notes: true

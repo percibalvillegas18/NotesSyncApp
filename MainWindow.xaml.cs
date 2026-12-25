@@ -22,10 +22,14 @@ public partial class MainWindow : Window
     private bool _suppressTagFilterEvents;
     private bool _hasUnsavedUiEdits;
     private string? _tagFilter;
+    private int _idlePollCount;
+    private const int MaxPollIntervalSeconds = 300;
 
     private WinForms.NotifyIcon? _trayIcon;
     private bool _isExiting;
     private bool _balloonShown;
+    private bool _authExpiredNotified;
+    private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly bool _startMinimized;
     private AppSettings _settings;
 
@@ -34,6 +38,7 @@ public partial class MainWindow : Window
         ThemeManager.Apply(_store.GetSetting("Theme") ?? "System");
 
         InitializeComponent();
+        PreviewKeyDown += MainWindow_PreviewKeyDown;
 
         _startMinimized = startMinimized;
         _syncService = new GoogleDriveSyncService(_store);
@@ -59,7 +64,7 @@ public partial class MainWindow : Window
         {
             Interval = TimeSpan.FromSeconds(_settings.SyncIntervalSeconds)
         };
-        _periodicSyncTimer.Tick += async (_, _) => await TriggerBackgroundSyncAsync();
+        _periodicSyncTimer.Tick += async (_, _) => await TriggerBackgroundSyncAsync(isPeriodicPoll: true);
 
         Loaded += MainWindow_Loaded;
     }
@@ -85,7 +90,7 @@ public partial class MainWindow : Window
                 {
                     SyncStatusText.Text = "Connecting to Google Drive...";
                     ActivityLog.Write("Auto-connecting to Google Drive");
-                    await _syncService.ConnectAsync(creds);
+                    await _syncService.ConnectAsync(creds, _lifetimeCts.Token);
                     UpdateGoogleUiState();
                     _periodicSyncTimer.Start();
                     await TriggerBackgroundSyncAsync();
@@ -168,10 +173,23 @@ public partial class MainWindow : Window
     private void ExitApplication()
     {
         _isExiting = true;
+        CancelBackgroundSync();
         FlushCurrentNoteToSqlite();
         CleanupTray();
         ActivityLog.Write("Application exiting");
         Application.Current.Shutdown();
+    }
+
+    /// <summary>Stops any in-flight sync or sign-in promptly when the app is shutting down.</summary>
+    private void CancelBackgroundSync()
+    {
+        _periodicSyncTimer?.Stop();
+        try
+        {
+            if (!_lifetimeCts.IsCancellationRequested)
+                _lifetimeCts.Cancel();
+        }
+        catch (ObjectDisposedException) { }
     }
 
     private void Window_Closing(object sender, CancelEventArgs e)
@@ -188,6 +206,7 @@ public partial class MainWindow : Window
 
     private void Window_Closed(object sender, EventArgs e)
     {
+        CancelBackgroundSync();
         if (!_isExiting)
         {
             CleanupTray();
@@ -221,6 +240,50 @@ public partial class MainWindow : Window
         }
     }
 
+    private void Restore_Click(object sender, RoutedEventArgs e)
+    {
+        var ofd = new OpenFileDialog
+        {
+            Title = "Select a backup zip to restore",
+            Filter = "NotesSyncApp backup (*.zip)|*.zip"
+        };
+        if (ofd.ShowDialog() != true) return;
+
+        var confirm = MessageBox.Show(this,
+            "Restoring a backup replaces the notes and attachments currently on this computer.\n\n" +
+            "A safety copy of the current data will be saved first.\n\nContinue?",
+            "Restore backup", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        try
+        {
+            _autoSaveTimer.Stop();
+            _hasUnsavedUiEdits = false;
+
+            var result = BackupService.RestoreFromBackupZip(ofd.FileName);
+
+            _currentNote = null;
+            _tagFilter = null;
+            RefreshNotesList(selectNoteId: null);
+            UpdateConflictButton();
+            ResetPollBackoff();
+            if (NotesListBox.Items.Count > 0) NotesListBox.SelectedIndex = 0;
+            else LoadNoteIntoEditor(null);
+
+            SyncStatusText.Text = $"Restored {result.NotesRestored} notes";
+            MessageBox.Show(this,
+                $"Restored {result.NotesRestored} note(s) and {result.AttachmentsRestored} attachment(s).\n\n" +
+                $"A safety copy of your previous data was saved to:\n{result.SafetyBackupPath}",
+                "Restore complete", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            ActivityLog.Write($"Restore failed: {ex.Message}");
+            MessageBox.Show(this, $"Restore failed:\n{ex.Message}", "Restore error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
     private void Theme_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as MenuItem)?.Tag is not string mode) return;
@@ -237,7 +300,7 @@ public partial class MainWindow : Window
         if (win.ShowDialog() == true)
         {
             _settings = AppSettings.Load(_store);
-            _periodicSyncTimer.Interval = TimeSpan.FromSeconds(_settings.SyncIntervalSeconds);
+            ResetPollBackoff();
         }
     }
 
@@ -269,16 +332,14 @@ public partial class MainWindow : Window
 
     private void RefreshNotesList(string? selectNoteId)
     {
-        var allNotes = _store.GetVisibleNotes();
-        RebuildTagFilter(allNotes);
-
         var search = SearchBox.Text.Trim();
-        var notes = allNotes.Where(n =>
-                (search.Length == 0 ||
-                 n.Title.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-                 n.Content.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-                 n.Tags.Contains(search, StringComparison.OrdinalIgnoreCase)) &&
-                (_tagFilter == null || n.TagList.Contains(_tagFilter, StringComparer.OrdinalIgnoreCase)))
+
+        // Unfiltered list only feeds the tag dropdown so the available tags stay stable while searching.
+        RebuildTagFilter(_store.GetVisibleNotes());
+
+        // Single search path: SQLite FTS5 (title, body and tags), then the in-memory tag filter.
+        var notes = _store.GetVisibleNotes(search.Length == 0 ? null : search)
+            .Where(n => _tagFilter == null || n.TagList.Contains(_tagFilter, StringComparer.OrdinalIgnoreCase))
             .ToList();
 
         var targetId = selectNoteId ?? _currentNote?.Id;
@@ -361,6 +422,7 @@ public partial class MainWindow : Window
                 ContentBox.Text = "";
                 LinksListBox.ItemsSource = null;
                 AttachmentsListBox.ItemsSource = null;
+                UpdateBacklinksButton();
                 return;
             }
 
@@ -370,6 +432,7 @@ public partial class MainWindow : Window
             ContentBox.Text = _currentNote.Content;
             LinksListBox.ItemsSource = _currentNote.Links.ToList();
             AttachmentsListBox.ItemsSource = _currentNote.Attachments.ToList();
+            UpdateBacklinksButton();
         }
         finally
         {
@@ -395,6 +458,7 @@ public partial class MainWindow : Window
         CaptureEditorIntoCurrentNote();
         _store.SaveNoteFromUi(_currentNote);
         _hasUnsavedUiEdits = false;
+        ResetPollBackoff();
 
         SyncStatusText.Text = _syncService.IsConnected ? "Saved locally (Pending sync...)" : "Saved locally";
         RefreshNotesList(_currentNote.Id);
@@ -411,21 +475,55 @@ public partial class MainWindow : Window
         _autoSaveTimer.Start();
     }
 
-    private async Task TriggerBackgroundSyncAsync()
+    private async Task TriggerBackgroundSyncAsync(bool isPeriodicPoll = false)
     {
         FlushCurrentNoteToSqlite();
         if (!_syncService.IsConnected) return;
+        if (_lifetimeCts.IsCancellationRequested) return;
 
         SyncStatusText.Text = "Syncing with Google Drive...";
         UpdateTrayStatus("Syncing...");
-        var result = await _syncService.SyncNowAsync();
+
+        SyncResult result;
+        try
+        {
+            result = await _syncService.SyncNowAsync(isPeriodicPoll, _lifetimeCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (_lifetimeCts.IsCancellationRequested) return;
+
         SyncStatusText.Text = result.Message;
         UpdateTrayStatus(result.Success ? "Synced" : "Sync failed");
         TransferBar.Visibility = Visibility.Collapsed;
         TransferText.Text = "";
         UpdateConflictButton();
 
-        if (result.Success)
+        if (!result.Success && result.FailureKind == SyncFailureKind.Auth)
+        {
+            // Sign-in expired or access revoked: polling cannot recover, stop it and tell the user once.
+            _periodicSyncTimer.Stop();
+            ActivityLog.Write("Google sign-in expired - background sync stopped until you reconnect.");
+            if (!isPeriodicPoll && !_authExpiredNotified)
+            {
+                _authExpiredNotified = true;
+                MessageBox.Show(
+                    "Your Google Drive sign-in expired or access was revoked.\n\n" +
+                    "Click 'Connect Google Drive' to sign in again.",
+                    "Google Drive sign-in needed", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            return;
+        }
+
+        if (isPeriodicPoll)
+            ApplyIdleBackoff(result);
+        else
+            ResetPollBackoff();
+
+        if (result.Success && (result.PulledChanges || result.PushedChanges))
         {
             var selectedId = _currentNote?.Id;
             RefreshNotesList(selectedId);
@@ -451,6 +549,35 @@ public partial class MainWindow : Window
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Background polling slows down when nothing is happening: after three idle
+    /// (or failed) periodic syncs the interval grows by 1.5x per idle poll, up to five
+    /// minutes. Any local edit, manual sync or successful change resets it to the user's setting.
+    /// </summary>
+    private void ApplyIdleBackoff(SyncResult result)
+    {
+        bool progressed = result.Success && (result.PulledChanges || result.PushedChanges);
+        if (progressed)
+        {
+            ResetPollBackoff();
+            return;
+        }
+
+        _idlePollCount = Math.Min(_idlePollCount + 1, 10);
+        if (_idlePollCount < 3) return;
+
+        var baseSeconds = Math.Max(_settings.SyncIntervalSeconds, 15);
+        var seconds = Math.Min(baseSeconds * Math.Pow(1.5, _idlePollCount - 2), MaxPollIntervalSeconds);
+        _periodicSyncTimer.Interval = TimeSpan.FromSeconds(seconds);
+    }
+
+    private void ResetPollBackoff()
+    {
+        _idlePollCount = 0;
+        if (_periodicSyncTimer != null)
+            _periodicSyncTimer.Interval = TimeSpan.FromSeconds(_settings.SyncIntervalSeconds);
     }
 
     private async void SyncNow_Click(object sender, RoutedEventArgs e) =>
@@ -482,8 +609,10 @@ public partial class MainWindow : Window
 
         _autoSaveTimer.Stop();
         _hasUnsavedUiEdits = false;
+        _lastDeletedNoteId = _currentNote.Id;
         _store.SoftDeleteNote(_currentNote.Id);
         _currentNote = null;
+        ShowUndoDelete(_lastDeletedNoteId);
 
         RefreshNotesList(selectNoteId: null);
         UpdateConflictButton();
@@ -632,10 +761,15 @@ public partial class MainWindow : Window
             GoogleBtn.IsEnabled = false;
             SyncStatusText.Text = "Waiting for Google sign-in in browser...";
             ActivityLog.Write("Connecting to Google Drive");
-            await _syncService.ConnectAsync(credsPath);
+            await _syncService.ConnectAsync(credsPath, _lifetimeCts.Token);
+            _authExpiredNotified = false;
             UpdateGoogleUiState();
             _periodicSyncTimer.Start();
             await TriggerBackgroundSyncAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            // App is closing while the sign-in was in progress.
         }
         catch (Exception ex)
         {

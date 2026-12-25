@@ -84,16 +84,44 @@ public partial class MainWindow
                 return;
 
             args.Cancel = true;
+
+            // [[wiki links]] are rendered as notesync:// links: open the note, never the web.
+            var wikiTarget = WikiLinks.TargetFromUri(args.Uri);
+            if (wikiTarget != null)
+            {
+                HandleWikiLink(wikiTarget);
+                return;
+            }
+
             OpenInBrowser(args.Uri);
         };
 
         PreviewWebView.CoreWebView2.NewWindowRequested += (_, args) =>
         {
             args.Handled = true;
+
+            var wikiTarget = WikiLinks.TargetFromUri(args.Uri);
+            if (wikiTarget != null)
+            {
+                HandleWikiLink(wikiTarget);
+                return;
+            }
+
             OpenInBrowser(args.Uri);
         };
 
         _previewReady = true;
+    }
+
+    private void HandleWikiLink(string title)
+    {
+        // Called from a WebView2 event while the preview is still rendering - hop to the dispatcher
+        // and only act while the preview is still the visible tab.
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (PreviewToggle.IsChecked == true)
+                OpenNoteByTitle(title);
+        }));
     }
 
     private void RenderPreview()

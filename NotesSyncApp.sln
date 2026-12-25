@@ -1,0 +1,34 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NotesSyncApp", "NotesSyncApp.csproj", "{9993AA0F-E965-4679-A983-08C36E9937B4}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NotesSyncApp.Core", "NotesSyncApp.Core\NotesSyncApp.Core.csproj", "{209D2774-839F-4453-83CF-2885E55A84EB}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NotesSyncApp.Tests", "NotesSyncApp.Tests\NotesSyncApp.Tests.csproj", "{33A25A4C-091A-4A68-BBAD-158ED005525A}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{9993AA0F-E965-4679-A983-08C36E9937B4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9993AA0F-E965-4679-A983-08C36E9937B4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9993AA0F-E965-4679-A983-08C36E9937B4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9993AA0F-E965-4679-A983-08C36E9937B4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{209D2774-839F-4453-83CF-2885E55A84EB}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{209D2774-839F-4453-83CF-2885E55A84EB}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{209D2774-839F-4453-83CF-2885E55A84EB}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{209D2774-839F-4453-83CF-2885E55A84EB}.Release|Any CPU.Build.0 = Release|Any CPU
+		{33A25A4C-091A-4A68-BBAD-158ED005525A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{33A25A4C-091A-4A68-BBAD-158ED005525A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{33A25A4C-091A-4A68-BBAD-158ED005525A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{33A25A4C-091A-4A68-BBAD-158ED005525A}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

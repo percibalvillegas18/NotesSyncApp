@@ -12,6 +12,12 @@
         <Menu DockPanel.Dock="Top">
             <MenuItem Header="_File">
                 <MenuItem Header="_Backup notes..." Click="Backup_Click"/>
+                <MenuItem Header="_Restore backup..." Click="Restore_Click"/>
+                <Separator/>
+                <MenuItem Header="_Export notes as Markdown..." Click="ExportMarkdown_Click"/>
+                <MenuItem Header="_Import Markdown files..." Click="ImportMarkdown_Click"/>
+                <Separator/>
+                <MenuItem Header="_Recently deleted..." Click="RecentlyDeleted_Click"/>
                 <Separator/>
                 <MenuItem Header="E_xit" Click="Exit_Click"/>
             </MenuItem>
@@ -21,6 +27,7 @@
                 <MenuItem Header="_Follow Windows" Tag="System" Click="Theme_Click"/>
             </MenuItem>
             <MenuItem Header="_Tools">
+                <MenuItem Header="_Quick open... (Ctrl+K)" Click="QuickOpen_Click"/>
                 <MenuItem Header="_Resolve sync conflicts..." Click="ShowConflicts_Click"/>
                 <MenuItem Header="_Settings..." Click="Settings_Click"/>
                 <MenuItem Header="View sync _log..." Click="ViewLog_Click"/>
@@ -50,7 +57,8 @@
 
             <DockPanel Grid.Row="0" Margin="0,0,0,10" LastChildFill="False">
                 <Button Content="+ New Note" Click="NewNote_Click" Padding="12,6" FontWeight="SemiBold" Margin="0,0,8,0"/>
-                <Button Content="Delete Note" Click="DeleteNote_Click" Padding="10,6" Margin="0,0,16,0"/>
+                <Button Content="Delete Note" Click="DeleteNote_Click" Padding="10,6" Margin="0,0,8,0"/>
+                <Button x:Name="UndoDeleteBtn" Content="Undo Delete" Click="UndoDelete_Click" Padding="10,6" Margin="0,0,8,0" Visibility="Collapsed"/>
 
                 <TextBlock Text="Search:" VerticalAlignment="Center" Margin="0,0,6,0"/>
                 <TextBox x:Name="SearchBox" Width="180" VerticalContentAlignment="Center" Padding="4" TextChanged="SearchBox_TextChanged"/>
@@ -75,7 +83,10 @@
                         <DataTemplate>
                             <StackPanel Margin="4">
                                 <TextBlock Text="{Binding DisplayTitle}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                                <TextBlock Text="{Binding DisplayUpdated}" FontSize="11" Foreground="Gray"/>
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Text="{Binding SyncBadge}" FontSize="11" Foreground="{DynamicResource SubtleFg}" Margin="6,0,0,0"/>
+                                    <TextBlock Text="{Binding DisplayUpdated}" FontSize="11" Foreground="Gray" TextTrimming="CharacterEllipsis"/>
+                                </DockPanel>
                                 <TextBlock Text="{Binding DisplayTags}" FontSize="11" Foreground="{DynamicResource SubtleFg}" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Text="{Binding ConflictBadge}" FontSize="11" FontWeight="SemiBold" Foreground="#C75000"/>
                             </StackPanel>
@@ -105,6 +116,9 @@
 
                         <DockPanel Grid.Row="0" Margin="0,0,0,4" LastChildFill="False">
                             <TextBlock Text="Content" FontSize="12" Foreground="Gray" VerticalAlignment="Center"/>
+                            <Button x:Name="BacklinksBtn" DockPanel.Dock="Right" Content="Backlinks" Click="Backlinks_Click"
+                                    Padding="8,2" Margin="0,0,6,0" IsEnabled="False"
+                                    ToolTip="Notes that link to this one with [[...]]"/>
                             <ToggleButton x:Name="PreviewToggle" DockPanel.Dock="Right" Content="Preview Markdown"
                                           Click="PreviewToggle_Click" Padding="8,2"/>
                         </DockPanel>

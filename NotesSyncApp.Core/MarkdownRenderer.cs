@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Markdig;
 
 namespace NotesSyncApp;
@@ -9,9 +10,17 @@ public static class MarkdownRenderer
         .DisableHtml()
         .Build();
 
+    // Markdown links/images can carry active-content URLs (javascript:, vbscript:, data:).
+    // The preview is rendered in a WebView2 that may navigate to any URL, so neutralise them.
+    private static readonly Regex UnsafeUrlPattern = new(
+        @"(?<attr>\b(?:href|src))\s*=\s*(?<q>[""'])\s*(?:javascript|vbscript|data)\s*:[^""']*\k<q>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public static string ToHtmlDocument(string markdown, bool dark)
     {
-        var body = Markdown.ToHtml(markdown ?? "", Pipeline);
+        // [[wiki links]] become notesync:// links that the app intercepts and opens as notes.
+        var body = Markdown.ToHtml(WikiLinks.ToMarkdownLinks(markdown), Pipeline);
+        body = UnsafeUrlPattern.Replace(body, m => $"{m.Groups["attr"].Value}={m.Groups["q"].Value}#{m.Groups["q"].Value}");
 
         var (bg, fg, muted, border, codeBg, link) = dark
             ? ("#2B2B2B", "#EDEDED", "#A0A0A0", "#4A4A4A", "#1E1E1E", "#6CB4FF")

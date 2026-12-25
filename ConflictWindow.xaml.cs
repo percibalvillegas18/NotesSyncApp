@@ -48,7 +48,7 @@ public partial class ConflictWindow : Window
 
         CopyBox.Text = _copy.Content;
         OriginalBox.Text = _original?.Content ?? "";
-        DiffText.Text = BuildDiffSummary(CopyBox.Text, OriginalBox.Text);
+        ShowDiff();
 
         SetButtonsEnabled(true);
     }
@@ -61,7 +61,8 @@ public partial class ConflictWindow : Window
         OriginalInfo.Text = "";
         CopyBox.Text = "";
         OriginalBox.Text = "";
-        DiffText.Text = "No conflicts. Everything is in sync.";
+        DiffHeader.Text = "";
+        DiffBox.Text = "No conflicts. Everything is in sync.";
         SetButtonsEnabled(false);
     }
 
@@ -100,26 +101,38 @@ public partial class ConflictWindow : Window
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
-    private static string BuildDiffSummary(string copyText, string originalText)
+    /// <summary>
+    /// Line-by-line diff between the Drive version (old) and this device's copy (new):
+    /// '-' marks lines only in the Google Drive version, '+' lines only on this device.
+    /// Title and tag differences are listed first.
+    /// </summary>
+    private void ShowDiff()
     {
-        static List<string> Lines(string s) => s.Split('\n')
-            .Select(l => l.Trim())
-            .Where(l => l.Length > 0)
-            .ToList();
+        if (_copy == null) return;
 
-        var copyLines = Lines(copyText);
-        var originalLines = Lines(originalText);
-        var onlyInCopy = copyLines.Except(originalLines).ToList();
-        var onlyInOriginal = originalLines.Except(copyLines).ToList();
+        var meta = new List<string>();
+        if (_original != null)
+        {
+            if ((_copy.Title ?? "") != _original.Title)
+                meta.Add($"Title: \"{_original.Title}\"  ->  \"{_copy.Title}\"");
+            if ((_copy.Tags ?? "") != _original.Tags)
+                meta.Add($"Tags: \"{_original.Tags}\"  ->  \"{_copy.Tags}\"");
+        }
 
-        if (onlyInCopy.Count == 0 && onlyInOriginal.Count == 0)
-            return "The text is the same in both versions. Titles, tags, links or attachments may still differ.";
+        var diff = TextDiff.Unified(OriginalBox.Text, CopyBox.Text);
+        if (diff.Count == 0)
+        {
+            DiffHeader.Text = meta.Count == 0
+                ? "No differences found"
+                : "Text is identical - only the title or tags differ";
+            DiffBox.Text = meta.Count == 0
+                ? "The text, title and tags are the same in both versions. Links or attachments may still differ."
+                : string.Join("\n", meta);
+            return;
+        }
 
-        var sb = new StringBuilder();
-        sb.AppendLine($"Lines only in conflict copy ({onlyInCopy.Count}):");
-        foreach (var line in onlyInCopy.Take(5)) sb.AppendLine("  + " + line);
-        sb.AppendLine($"Lines only in original ({onlyInOriginal.Count}):");
-        foreach (var line in onlyInOriginal.Take(5)) sb.AppendLine("  - " + line);
-        return sb.ToString().TrimEnd();
+        DiffHeader.Text = "Changes  ( - only in the Google Drive version,  + only on this device )";
+        var body = TextDiff.ToText(diff);
+        DiffBox.Text = meta.Count > 0 ? string.Join("\n", meta) + "\n\n" + body : body;
     }
 }

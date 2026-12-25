@@ -72,8 +72,12 @@
                     </DockPanel>
                 </Grid>
 
-                <TextBlock x:Name="DiffText" Grid.Row="1" TextWrapping="Wrap" FontFamily="Consolas" FontSize="12"
-                           Margin="0,8,0,0" Foreground="{DynamicResource SubtleFg}"/>
+                <DockPanel Grid.Row="1" Margin="0,8,0,0" Height="150">
+                    <TextBlock DockPanel.Dock="Top" x:Name="DiffHeader" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <TextBox x:Name="DiffBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                             HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
+                             FontFamily="Consolas" FontSize="12" Padding="4"/>
+                </DockPanel>
             </Grid>
         </Grid>
     </DockPanel>
