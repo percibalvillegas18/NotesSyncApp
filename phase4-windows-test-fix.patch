@@ -1,0 +1,94 @@
+diff --git a/NotesSyncApp.Tests/LocalStoreTests.cs b/NotesSyncApp.Tests/LocalStoreTests.cs
+index 98d7dde..03b3a78 100644
+--- a/NotesSyncApp.Tests/LocalStoreTests.cs
++++ b/NotesSyncApp.Tests/LocalStoreTests.cs
+@@ -40,6 +40,9 @@ public class LocalStoreTests
+         using var tmp = new TempStore();
+         var note = new NoteItem { Id = "n1", Title = "Original", Content = "v1" };
+         tmp.Store.SaveNoteFromUi(note);
++        // Backdate the first save so the next one is guaranteed to be newer, whatever the
++        // clock resolution of the machine (Windows ticks are ~15.6 ms).
++        tmp.SetUpdatedAt("n1", "2026-01-01T00:00:00.0000000Z");
+         var stale = tmp.Store.GetNoteById("n1")!;
+ 
+         // Another save happened in between (newer UpdatedAtUtc in the database).
+@@ -102,6 +105,8 @@ public class LocalStoreTests
+     {
+         var tmp = new TempStore();
+         tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "Original", Content = "v1" });
++        // Backdate so the second save always gets a newer timestamp (see SaveNoteFromUi_StaleCopy test).
++        tmp.SetUpdatedAt("n1", "2026-01-01T00:00:00.0000000Z");
+         var stale = tmp.Store.GetNoteById("n1")!;
+         var latest = tmp.Store.GetNoteById("n1")!;
+         latest.Content = "v2";
+@@ -139,6 +144,8 @@ public class LocalStoreTests
+         using var tmp = new TempStore();
+         var note = new NoteItem { Id = "n1", Title = "T", Content = "c" };
+         tmp.Store.SaveNoteFromUi(note);
++        // Backdate the upload timestamp so the edit below is guaranteed to be newer.
++        tmp.SetUpdatedAt("n1", "2026-01-01T00:00:00.0000000Z");
+         var uploadedAt = tmp.Store.GetNoteById("n1")!.UpdatedAtUtc;
+ 
+         var edited = tmp.Store.GetNoteById("n1")!;
+diff --git a/NotesSyncApp.Tests/SyncEngineTests.cs b/NotesSyncApp.Tests/SyncEngineTests.cs
+index 3198b05..dca5f7a 100644
+--- a/NotesSyncApp.Tests/SyncEngineTests.cs
++++ b/NotesSyncApp.Tests/SyncEngineTests.cs
+@@ -72,6 +72,22 @@ public sealed class TempStore : IDisposable
+         Store = new LocalStore(Dir);
+     }
+ 
++    /// <summary>
++    /// Overwrites the stored timestamp of a note. Tests use this to simulate a save that happened
++    /// earlier or later without depending on the clock resolution of the machine (on Windows
++    /// DateTime.UtcNow only advances in ~15.6 ms steps, so two quick saves can share a timestamp).
++    /// </summary>
++    public void SetUpdatedAt(string noteId, string updatedAtUtc)
++    {
++        using var conn = new SqliteConnection($"Data Source={Store.DbPath}");
++        conn.Open();
++        using var cmd = conn.CreateCommand();
++        cmd.CommandText = "UPDATE Notes SET UpdatedAtUtc = $t WHERE Id = $id;";
++        cmd.Parameters.AddWithValue("$t", updatedAtUtc);
++        cmd.Parameters.AddWithValue("$id", noteId);
++        cmd.ExecuteNonQuery();
++    }
++
+     public void Dispose()
+     {
+         try
+diff --git a/NotesSyncApp.Tests/TrashTests.cs b/NotesSyncApp.Tests/TrashTests.cs
+index 1f7f26a..e1563f2 100644
+--- a/NotesSyncApp.Tests/TrashTests.cs
++++ b/NotesSyncApp.Tests/TrashTests.cs
+@@ -10,7 +10,8 @@ public class TrashTests
+     {
+         using var tmp = new TempStore();
+         tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "T", Content = "body" });
+-        var before = tmp.Store.GetNoteById("n1")!;
++        const string oldUtc = "2026-01-01T00:00:00.0000000Z";
++        tmp.SetUpdatedAt("n1", oldUtc);
+ 
+         tmp.Store.SoftDeleteNote("n1");
+ 
+@@ -24,7 +25,7 @@ public class TrashTests
+         var restored = tmp.Store.GetNoteById("n1")!;
+         Assert.False(restored.IsDeleted);
+         Assert.True(restored.IsDirty);
+-        Assert.NotEqual(before.UpdatedAtUtc, restored.UpdatedAtUtc);
++        Assert.True(DateTimeOffset.Parse(restored.UpdatedAtUtc) > DateTimeOffset.Parse(oldUtc));
+         Assert.Equal(new[] { "n1" }, tmp.Store.GetVisibleNotes().Select(n => n.Id).ToArray());
+         Assert.Empty(tmp.Store.GetRecentlyDeletedNotes());
+ 
+@@ -57,8 +58,10 @@ public class TrashTests
+         tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "One", Content = "1" });
+         tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n2", Title = "Two", Content = "2" });
+         tmp.Store.SoftDeleteNote("n1");
+-        Thread.Sleep(5);
+         tmp.Store.SoftDeleteNote("n2");
++        // Explicit deletion times so the order does not depend on the clock resolution.
++        tmp.SetUpdatedAt("n1", "2026-01-01T00:00:00.0000000Z");
++        tmp.SetUpdatedAt("n2", "2026-01-02T00:00:00.0000000Z");
+ 
+         Assert.Equal(2, tmp.Store.GetRecentlyDeletedNotes().Count);
+ 

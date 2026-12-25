@@ -72,6 +72,22 @@ public sealed class TempStore : IDisposable
         Store = new LocalStore(Dir);
     }
 
+    /// <summary>
+    /// Overwrites the stored timestamp of a note. Tests use this to simulate a save that happened
+    /// earlier or later without depending on the clock resolution of the machine (on Windows
+    /// DateTime.UtcNow only advances in ~15.6 ms steps, so two quick saves can share a timestamp).
+    /// </summary>
+    public void SetUpdatedAt(string noteId, string updatedAtUtc)
+    {
+        using var conn = new SqliteConnection($"Data Source={Store.DbPath}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE Notes SET UpdatedAtUtc = $t WHERE Id = $id;";
+        cmd.Parameters.AddWithValue("$t", updatedAtUtc);
+        cmd.Parameters.AddWithValue("$id", noteId);
+        cmd.ExecuteNonQuery();
+    }
+
     public void Dispose()
     {
         try

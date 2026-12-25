@@ -10,7 +10,8 @@ public class TrashTests
     {
         using var tmp = new TempStore();
         tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "T", Content = "body" });
-        var before = tmp.Store.GetNoteById("n1")!;
+        const string oldUtc = "2026-01-01T00:00:00.0000000Z";
+        tmp.SetUpdatedAt("n1", oldUtc);
 
         tmp.Store.SoftDeleteNote("n1");
 
@@ -24,7 +25,7 @@ public class TrashTests
         var restored = tmp.Store.GetNoteById("n1")!;
         Assert.False(restored.IsDeleted);
         Assert.True(restored.IsDirty);
-        Assert.NotEqual(before.UpdatedAtUtc, restored.UpdatedAtUtc);
+        Assert.True(DateTimeOffset.Parse(restored.UpdatedAtUtc) > DateTimeOffset.Parse(oldUtc));
         Assert.Equal(new[] { "n1" }, tmp.Store.GetVisibleNotes().Select(n => n.Id).ToArray());
         Assert.Empty(tmp.Store.GetRecentlyDeletedNotes());
 
@@ -57,8 +58,10 @@ public class TrashTests
         tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "One", Content = "1" });
         tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n2", Title = "Two", Content = "2" });
         tmp.Store.SoftDeleteNote("n1");
-        Thread.Sleep(5);
         tmp.Store.SoftDeleteNote("n2");
+        // Explicit deletion times so the order does not depend on the clock resolution.
+        tmp.SetUpdatedAt("n1", "2026-01-01T00:00:00.0000000Z");
+        tmp.SetUpdatedAt("n2", "2026-01-02T00:00:00.0000000Z");
 
         Assert.Equal(2, tmp.Store.GetRecentlyDeletedNotes().Count);
 

@@ -40,6 +40,9 @@ public class LocalStoreTests
         using var tmp = new TempStore();
         var note = new NoteItem { Id = "n1", Title = "Original", Content = "v1" };
         tmp.Store.SaveNoteFromUi(note);
+        // Backdate the first save so the next one is guaranteed to be newer, whatever the
+        // clock resolution of the machine (Windows ticks are ~15.6 ms).
+        tmp.SetUpdatedAt("n1", "2026-01-01T00:00:00.0000000Z");
         var stale = tmp.Store.GetNoteById("n1")!;
 
         // Another save happened in between (newer UpdatedAtUtc in the database).
@@ -102,6 +105,8 @@ public class LocalStoreTests
     {
         var tmp = new TempStore();
         tmp.Store.SaveNoteFromUi(new NoteItem { Id = "n1", Title = "Original", Content = "v1" });
+        // Backdate so the second save always gets a newer timestamp (see SaveNoteFromUi_StaleCopy test).
+        tmp.SetUpdatedAt("n1", "2026-01-01T00:00:00.0000000Z");
         var stale = tmp.Store.GetNoteById("n1")!;
         var latest = tmp.Store.GetNoteById("n1")!;
         latest.Content = "v2";
@@ -139,6 +144,8 @@ public class LocalStoreTests
         using var tmp = new TempStore();
         var note = new NoteItem { Id = "n1", Title = "T", Content = "c" };
         tmp.Store.SaveNoteFromUi(note);
+        // Backdate the upload timestamp so the edit below is guaranteed to be newer.
+        tmp.SetUpdatedAt("n1", "2026-01-01T00:00:00.0000000Z");
         var uploadedAt = tmp.Store.GetNoteById("n1")!.UpdatedAtUtc;
 
         var edited = tmp.Store.GetNoteById("n1")!;
